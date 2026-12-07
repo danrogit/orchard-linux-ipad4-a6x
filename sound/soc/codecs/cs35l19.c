@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Danro / danrogit
 /*
  * Cirrus Logic CS35L19 boosted class-D speaker amplifier (iPad mini 1).
  *
@@ -75,6 +76,9 @@ struct cs35l19 {
 	unsigned int rev;
 	unsigned int rate_code;
 	unsigned int slot;		/* TDM slot index (slots are 32 bits) */
+	unsigned int vol_limit;		/* control steps, 0 = -102 dB; 228 = +12 dB */
+	struct snd_kcontrol_new vol_ctl;
+	struct soc_mixer_control vol_mc;
 };
 
 static void cs35l19_alive(struct work_struct *work)
@@ -235,6 +239,40 @@ static const struct snd_kcontrol_new cs35l19_controls[] = {
 			  cs35l19_vol_tlv),
 };
 
+#define CS35L19_VOL_STEPS	0xe4	/* 0 = -102 dB, 204 = 0 dB, 228 = +12 dB */
+
+/* register value (two's complement half-dB) <-> control steps */
+static unsigned int cs35l19_vol_to_steps(unsigned int reg)
+{
+	return (reg - 0x34) & 0xff;
+}
+
+/*
+ * "Speaker Volume", its top cut to "cirrus,volume-limit" steps when the
+ * device tree gives one (there is no speaker protection here); the
+ * register is clamped to it before the amp powers up.
+ */
+static int cs35l19_component_probe(struct snd_soc_component *component)
+{
+	struct cs35l19 *cs = snd_soc_component_get_drvdata(component);
+	unsigned int reg;
+
+	cs->vol_ctl = cs35l19_controls[0];
+	cs->vol_mc = *(struct soc_mixer_control *)cs35l19_controls[0].private_value;
+	/* platform_max, not max: max also sizes the SX control's value mask */
+	if (cs->vol_limit < CS35L19_VOL_STEPS)
+		cs->vol_mc.platform_max = cs->vol_limit;
+	cs->vol_ctl.private_value = (unsigned long)&cs->vol_mc;
+
+	if (cs->vol_limit < CS35L19_VOL_STEPS &&
+	    !regmap_read(cs->regmap, CS35L19_DIG_VOL, &reg) &&
+	    cs35l19_vol_to_steps(reg) > cs->vol_limit)
+		regmap_write(cs->regmap, CS35L19_DIG_VOL,
+			     (cs->vol_limit + 0x34) & 0xff);
+
+	return snd_soc_add_component_controls(component, &cs->vol_ctl, 1);
+}
+
 static const struct snd_soc_dapm_widget cs35l19_widgets[] = {
 	SND_SOC_DAPM_AIF_IN("SDIN", "Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_OUT_DRV_E("AMP", SND_SOC_NOPM, 0, 0, NULL, 0,
@@ -301,8 +339,7 @@ static struct snd_soc_dai_driver cs35l19_dai = {
 };
 
 static const struct snd_soc_component_driver cs35l19_component = {
-	.controls = cs35l19_controls,
-	.num_controls = ARRAY_SIZE(cs35l19_controls),
+	.probe = cs35l19_component_probe,
 	.dapm_widgets = cs35l19_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(cs35l19_widgets),
 	.dapm_routes = cs35l19_routes,
@@ -354,6 +391,9 @@ static int cs35l19_i2c_probe(struct i2c_client *client)
 		usleep_range(2000, 3000);
 
 	memcpy(cs->cfg, cs35l19_default_cfg, sizeof(cs->cfg));
+	if (of_property_read_u32(dev->of_node, "cirrus,volume-limit", &cs->vol_limit) ||
+	    !cs->vol_limit || cs->vol_limit > CS35L19_VOL_STEPS)
+		cs->vol_limit = CS35L19_VOL_STEPS;
 	n = of_property_count_u8_elems(dev->of_node, "apple,speaker-config");
 	if (n == CS35L19_CFG_LEN)
 		of_property_read_u8_array(dev->of_node, "apple,speaker-config",

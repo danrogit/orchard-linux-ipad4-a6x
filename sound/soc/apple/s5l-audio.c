@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Danro / danrogit
 /*
  * The iPad mini 1's speakers: A5 (S5L8942X) MCA0 + CDMA + two CS35L19 amps.
  *
@@ -45,6 +46,21 @@
  * reads, RXCOM started and stopped as TXCOM is; capture and playback share
  * the port's clocks, so they share its rate.  Each direction has its own
  * channel, command ring and period clock (struct s5l_dir).
+ *
+ * The iPad 4 (A6X, S5L8955X; "apple,s5l8955x-audio") has the mini's blocks
+ * at the same addresses -- MCA0, I2S1, AE2, the i2s-switch, two CS35L19 amps
+ * -- with three differences, all read out of its iOS 8.4.1 kernelcache and
+ * iBoot:
+ *
+ *   NCOs     16-byte banks at PMGR + 0x2b0, programmed by
+ *            AppleS5L8950XPerformanceController's setter (0x80da41a8):
+ *            stop (0x82000000) first, then 0x92000000, the increments,
+ *            0x92000400 / 0x92000c00 / 0x92000800, waiting for
+ *            CTRL & 0x40000200 to clear after every write; off is 0x80010000.
+ *   CDMA v5  AppleCDMA (0x80aef85a) uses transfer attribute 0xb for output
+ *            and 0x7 for input in CSR and command bits 27:24, where v3/v4
+ *            use 0x2; and DAR takes the FIFO's full physical address.
+ *   channel  0x23, request line 0xb (ADT mca0 dma-channels).
  */
 
 #include <linux/clk.h>
@@ -60,6 +76,7 @@
 #include <linux/property.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
+#include <sound/tlv.h>
 
 /* MCA (AppleAE2MCA) */
 #define MCA_FMT			0x08	/* 32 - sample bits, TX | RX << 8 */
@@ -121,9 +138,13 @@
 #define CDMA_CSR_ABORT		BIT(1)
 #define CDMA_CSR_RUNNING	BIT(16)
 #define CDMA_CSR_CLEAR		(BIT(18) | BIT(19) | BIT(20))
-#define CDMA_CSR_START		(0x02000000 | CDMA_CSR_CLEAR | BIT(3) | BIT(0))
+/* bits 27:24 of CSR and of a data command: the transfer attribute */
+#define CDMA_ATTR_V3		0x02000000	/* cdma-version 3 and 4, both ways */
+#define CDMA_ATTR_V5_TX		0x0b000000	/* cdma-version 5, to the device */
+#define CDMA_ATTR_V5_RX		0x07000000	/* cdma-version 5, from the device */
+#define CDMA_CSR_START		(CDMA_CSR_CLEAR | BIT(3) | BIT(0))
 #define CDMA_DCR_TO_DEV		BIT(1)		/* memory to device; clear: device to memory */
-#define CDMA_CMD_DATA		0x02000103
+#define CDMA_CMD_DATA		0x00000103
 #define CDMA_DBR_MAX		0x7ffffff0
 #define CDMA_MAX_CMDS		64
 
@@ -135,12 +156,23 @@
 #define S5X_AE2_I2S0		0
 #define S5X_MCLK_HZ		6000000
 
+/* A6X NCO control words (AppleS5L8950XPerformanceController, 0x80da41a8) */
+#define S6X_NCO_STOP		0x82000000
+#define S6X_NCO_LOAD		0x92000000
+#define S6X_NCO_LATCH0		0x92000400
+#define S6X_NCO_LATCH1		0x92000c00
+#define S6X_NCO_RUN		0x92000800
+#define S6X_NCO_OFF		0x80010000
+#define S6X_NCO_BUSY		0x40000200
+
 struct s5l_audio;
 
 /* what differs between the A5's MCA0 + I2S1 (the mini) and I2S0 alone (the
  * A5X's, the S5L8940X's) */
 struct s5l_variant {
 	bool mca;			/* data through MCA0, else through I2S0 */
+	bool a6x_nco;			/* the A6X's NCO control sequence */
+	unsigned int cdma_version;	/* 3 (or 4): attribute 2; 5: 0xb / 0x7 */
 	const char *port_clk;		/* power state held while the PCM is open */
 	const char *mclk_name;
 	const struct clk_ops *mclk_ops;
@@ -181,6 +213,7 @@ struct s5l_audio {
 	const struct s5l_variant *v;
 	void __iomem *mca, *i2s, *mcs, *acs, *sw, *nco, *cdma;
 	struct clk *port_clk;
+	struct clk *cdma_clk;		/* optional */
 	struct clk_hw mclk;
 	u32 nco_ref;
 
@@ -196,13 +229,72 @@ struct s5l_audio {
 	struct snd_soc_card card;
 	struct snd_soc_dai_link link;
 	struct snd_soc_dai_link_component cpu, platform, *codecs;
+	struct snd_kcontrol *amp_vol[2];	/* the amps' "Speaker Volume" */
 };
+
+/*
+ * The A6X's: every write to the control word or an increment waits for
+ * CTRL & 0x40000200 to clear, as iOS's does.  r + 4 and r + 8 are the same
+ * increments as the A5's.
+ */
+static int s6x_nco_wait(void __iomem *r)
+{
+	u32 v;
+
+	return readl_poll_timeout_atomic(r, v, !(v & S6X_NCO_BUSY), 1, 1000);
+}
+
+static int s6x_nco_set(struct s5l_audio *a, int n, u32 hz)
+{
+	void __iomem *r = a->nco + 16 * n;
+	int ret;
+
+	writel(S6X_NCO_STOP, r);
+	ret = s6x_nco_wait(r);
+	if (ret)
+		goto out;
+	if (!hz) {
+		writel(S6X_NCO_OFF, r);
+		ret = s6x_nco_wait(r);
+		goto out;
+	}
+	writel(S6X_NCO_LOAD, r);
+	ret = s6x_nco_wait(r);
+	if (ret)
+		goto out;
+	writel(2 * hz, r + 4);
+	ret = s6x_nco_wait(r);
+	if (ret)
+		goto out;
+	writel(2 * hz - a->nco_ref, r + 8);
+	ret = s6x_nco_wait(r);
+	if (ret)
+		goto out;
+	writel(S6X_NCO_LATCH0, r);
+	ret = s6x_nco_wait(r);
+	if (ret)
+		goto out;
+	writel(S6X_NCO_LATCH1, r);
+	ret = s6x_nco_wait(r);
+	if (ret)
+		goto out;
+	writel(S6X_NCO_RUN, r);
+	ret = s6x_nco_wait(r);
+out:
+	if (ret)
+		dev_err_ratelimited(a->dev, "NCO %d stuck busy (CTRL %08x)\n",
+				    n, readl(r));
+	return ret;
+}
 
 static int s5l_nco_set(struct s5l_audio *a, int n, u32 hz)
 {
 	void __iomem *r = a->nco + 16 * n;
 	u32 v;
 	int ret;
+
+	if (a->v->a6x_nco)
+		return s6x_nco_set(a, n, hz);
 
 	writel(hz ? 0x90000000 : 0, r);
 	ret = readl_poll_timeout_atomic(r, v, !(v & BIT(30)), 1, 1000);
@@ -454,6 +546,14 @@ static void __iomem *s5l_ch(struct s5l_dir *d)
 	return d->a->cdma + CDMA_CH(d->ch);
 }
 
+/* the transfer attribute, bits 27:24 of CSR and of the data commands */
+static u32 s5l_dma_attr(struct s5l_dir *d)
+{
+	if (d->a->v->cdma_version >= 5)
+		return d->capture ? CDMA_ATTR_V5_RX : CDMA_ATTR_V5_TX;
+	return CDMA_ATTR_V3;
+}
+
 static void s5l_dma_stop(struct s5l_dir *d)
 {
 	void __iomem *ch = s5l_ch(d);
@@ -480,7 +580,10 @@ static int s5l_dma_start(struct s5l_dir *d, unsigned int first)
 	writel(CDMA_CSR_ABORT, ch + CDMA_CSR);
 	udelay(10);
 	writel(dcr, ch + CDMA_DCR);
-	writel(d->fifo & 0xffffff, ch + CDMA_DAR);
+	/* v5: the FIFO's full address, as AppleCDMA copies it from the ADT
+	 * (0x80af0dde); earlier versions took the low 24 bits */
+	writel(a->v->cdma_version >= 5 ? d->fifo : d->fifo & 0xffffff,
+	       ch + CDMA_DAR);
 	writel(CDMA_DBR_MAX, ch + CDMA_DBR);
 	writel(d->cmds_dma + 32 * first, ch + CDMA_CAR);
 	if ((readl(ch + CDMA_DCR) & 0x003f00fe) != dcr) {
@@ -488,7 +591,7 @@ static int s5l_dma_start(struct s5l_dir *d, unsigned int first)
 			d->ch, readl(ch + CDMA_DCR));
 		return -EBUSY;
 	}
-	writel(CDMA_CSR_START, ch + CDMA_CSR);
+	writel(s5l_dma_attr(d) | CDMA_CSR_START, ch + CDMA_CSR);
 	return 0;
 }
 
@@ -500,7 +603,7 @@ static void s5l_build_ring(struct s5l_dir *d)
 		__le32 *c = d->cmds + 8 * i;
 
 		c[0] = cpu_to_le32(d->cmds_dma + 32 * ((i + 1) % d->periods));
-		c[1] = cpu_to_le32(CDMA_CMD_DATA);
+		c[1] = cpu_to_le32(s5l_dma_attr(d) | CDMA_CMD_DATA);
 		c[2] = cpu_to_le32(d->buf_dma + i * d->period_bytes);
 		c[3] = cpu_to_le32(d->period_bytes);
 	}
@@ -782,6 +885,117 @@ static int s5l_card_init(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+/*
+ * "Speaker Playback Volume": one stereo control over the two amps' own
+ * volumes (left = the first amp, right = the second), the name the ALSA
+ * card profiles (and so PipeWire) take as the speaker's hardware volume.
+ * It forwards to the amps' controls, so their limits are its limits.
+ */
+static const DECLARE_TLV_DB_SCALE(s5l_spk_vol_tlv, -10200, 50, 0);
+
+static int s5l_spk_vol_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *uinfo)
+{
+	struct s5l_audio *a = snd_soc_card_get_drvdata(snd_kcontrol_chip(kc));
+	struct snd_ctl_elem_info *ai;
+	long max = LONG_MAX;
+	int i, ret = 0;
+
+	ai = kzalloc(sizeof(*ai), GFP_KERNEL);
+	if (!ai)
+		return -ENOMEM;
+	for (i = 0; i < 2 && !ret; i++) {
+		memset(ai, 0, sizeof(*ai));
+		ret = a->amp_vol[i]->info(a->amp_vol[i], ai);
+		max = min(max, ai->value.integer.max);
+	}
+	kfree(ai);
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 2;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = max;
+	return ret;
+}
+
+static int s5l_spk_vol_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc)
+{
+	struct s5l_audio *a = snd_soc_card_get_drvdata(snd_kcontrol_chip(kc));
+	struct snd_ctl_elem_value *v;
+	int i, ret = 0;
+
+	v = kzalloc(sizeof(*v), GFP_KERNEL);
+	if (!v)
+		return -ENOMEM;
+	for (i = 0; i < 2 && !ret; i++) {
+		ret = a->amp_vol[i]->get(a->amp_vol[i], v);
+		uc->value.integer.value[i] = v->value.integer.value[0];
+	}
+	kfree(v);
+	return ret;
+}
+
+static int s5l_spk_vol_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc)
+{
+	struct s5l_audio *a = snd_soc_card_get_drvdata(snd_kcontrol_chip(kc));
+	struct snd_ctl_elem_value *v;
+	int i, ret, changed = 0;
+
+	v = kzalloc(sizeof(*v), GFP_KERNEL);
+	if (!v)
+		return -ENOMEM;
+	for (i = 0; i < 2; i++) {
+		memset(v, 0, sizeof(*v));
+		v->value.integer.value[0] = uc->value.integer.value[i];
+		ret = a->amp_vol[i]->put(a->amp_vol[i], v);
+		if (ret < 0)
+			break;
+		if (ret > 0) {
+			changed = 1;
+			snd_ctl_notify(a->card.snd_card, SNDRV_CTL_EVENT_MASK_VALUE,
+				       &a->amp_vol[i]->id);
+		}
+	}
+	kfree(v);
+	return ret < 0 ? ret : changed;
+}
+
+static const struct snd_kcontrol_new s5l_spk_vol = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "Speaker Playback Volume",
+	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE | SNDRV_CTL_ELEM_ACCESS_TLV_READ,
+	.tlv.p = s5l_spk_vol_tlv,
+	.info = s5l_spk_vol_info,
+	.get = s5l_spk_vol_get,
+	.put = s5l_spk_vol_put,
+};
+
+/* after every component's controls exist: find the amps' and add ours */
+static int s5l_card_late_probe(struct snd_soc_card *card)
+{
+	struct s5l_audio *a = snd_soc_card_get_drvdata(card);
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_soc_dai *codec_dai;
+	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
+	int i;
+
+	if (!a->v->mca || a->link.num_codecs != 2)
+		return 0;
+	rtd = snd_soc_get_pcm_runtime(card, &a->link);
+	if (!rtd)
+		return 0;
+	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+		const char *prefix = codec_dai->component->name_prefix;
+
+		snprintf(name, sizeof(name), "%s%sSpeaker Volume",
+			 prefix ?: "", prefix ? " " : "");
+		a->amp_vol[i] = snd_soc_card_get_kcontrol(card, name);
+		if (!a->amp_vol[i]) {
+			dev_warn(card->dev, "no \"%s\": no Speaker Playback Volume\n", name);
+			return 0;
+		}
+	}
+	return snd_soc_add_card_controls(card, &s5l_spk_vol, 1);
+}
+
 static int s5l_card_setup(struct s5l_audio *a, struct device *dev)
 {
 	struct device_node *np = a->dev->of_node;
@@ -821,6 +1035,8 @@ static int s5l_card_setup(struct s5l_audio *a, struct device *dev)
 	a->card.driver_name = "s5l-audio";
 	a->card.dai_link = l;
 	a->card.num_links = 1;
+	a->card.late_probe = s5l_card_late_probe;
+	snd_soc_card_set_drvdata(&a->card, a);
 	return devm_snd_soc_register_card(dev, &a->card);
 }
 
@@ -906,6 +1122,11 @@ static int s5l_audio_probe(struct platform_device *pdev)
 		!of_property_read_u32_index(dev->of_node, "apple,capture-dma-channel", 1,
 					    &a->dir[SNDRV_PCM_STREAM_CAPTURE].req);
 
+	/* CDMA's power state, if the device tree gives it; iBoot leaves it on */
+	a->cdma_clk = devm_clk_get_optional_enabled(dev, "cdma");
+	if (IS_ERR(a->cdma_clk))
+		return dev_err_probe(dev, PTR_ERR(a->cdma_clk), "no cdma power state\n");
+
 	a->port_clk = devm_clk_get(dev, a->v->port_clk);
 	if (IS_ERR(a->port_clk))
 		return dev_err_probe(dev, PTR_ERR(a->port_clk), "no %s power state\n",
@@ -956,6 +1177,7 @@ static int s5l_audio_probe(struct platform_device *pdev)
 
 static const struct s5l_variant s5l8942x_variant = {
 	.mca = true,
+	.cdma_version = 3,
 	.port_clk = "mca",
 	.mclk_name = "s5l-spk-mclk",
 	.mclk_ops = &s5l_mclk_ops,
@@ -972,7 +1194,29 @@ static const struct s5l_variant s5l8942x_variant = {
 	.port_stop = s5l_port_stop,
 };
 
+/* the iPad 4: the mini's speaker path with the A6X's NCOs and CDMA v5 */
+static const struct s5l_variant s5l8955x_variant = {
+	.mca = true,
+	.a6x_nco = true,
+	.cdma_version = 5,
+	.port_clk = "mca",
+	.mclk_name = "s6x-spk-mclk",
+	.mclk_ops = &s5l_mclk_ops,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE,
+	.dai_name = "s5l-mca0",
+	.stream_name = "Speakers",
+	.codecs_prop = "apple,speaker-amps",
+	.codec_dai = "cs35l19",
+	.card_name = "iPad4",
+	.card_long_name = "iPad 4 speakers",
+	.card_init = s5l_card_init,
+	.port_prepare = s5l_port_prepare,
+	.port_start = s5l_port_start,
+	.port_stop = s5l_port_stop,
+};
+
 static const struct s5l_variant s5l8945x_variant = {
+	.cdma_version = 3,
 	.port_clk = "i2s",
 	.mclk_name = "s5x-codec-mclk",
 	.mclk_ops = &s5x_mclk_ops,
@@ -993,6 +1237,7 @@ static const struct s5l_variant s5l8945x_variant = {
 
 /* the iPad 2: the iPad 3's I2S0 and codec, and their capture side */
 static const struct s5l_variant s5l8940x_variant = {
+	.cdma_version = 3,
 	.port_clk = "i2s",
 	.mclk_name = "s5l-codec-mclk",
 	.mclk_ops = &s5x_mclk_ops,
@@ -1014,6 +1259,7 @@ static const struct of_device_id s5l_audio_of_match[] = {
 	{ .compatible = "apple,s5l8942x-audio", .data = &s5l8942x_variant },
 	{ .compatible = "apple,s5l8945x-audio", .data = &s5l8945x_variant },
 	{ .compatible = "apple,s5l8940x-audio", .data = &s5l8940x_variant },
+	{ .compatible = "apple,s5l8955x-audio", .data = &s5l8955x_variant },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, s5l_audio_of_match);
@@ -1042,5 +1288,5 @@ static void __exit s5l_audio_exit(void)
 }
 module_exit(s5l_audio_exit);
 
-MODULE_DESCRIPTION("Apple A5/A5X audio: MCA0 or I2S0, CDMA both ways, and the card");
+MODULE_DESCRIPTION("Apple A5/A5X/A6X audio: MCA0 or I2S0, CDMA both ways, and the card");
 MODULE_LICENSE("GPL");
