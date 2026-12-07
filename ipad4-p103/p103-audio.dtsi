@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Danro / danrogit
+/*
+ * iPad 4 (P103, A6X / S5L8955X) speakers: MCA0 -> two CS35L19 amps on i2c0.
+ * Append to (or #include after) p103-full.dts.  Needs the a6x-audio kernel
+ * patch ("apple,s5l8955x-audio").
+ * Addresses are bus-local; the soc node adds 0x30000000.
+ */
+&{/soc@30000000} {
+	/* pmgr/device-clocks: AUDIO (PS index 0x28) is the parent of both
+	 * port gates; CDMA (0x1f) is left on by iBoot and held on here. */
+	audio_ps: audio-ps@f1010a0 {
+		compatible = "apple,s5l8940x-pmgr-clk-gate";
+		#clock-cells = <0>;
+		reg = <0xf1010a0 0x4>;
+		clocks = <&{/clock-24000000}>;
+		clock-output-names = "audio-ps";
+	};
+
+	i2s1_ps: i2s1-ps@f1010a8 {
+		compatible = "apple,s5l8940x-pmgr-clk-gate";
+		#clock-cells = <0>;
+		reg = <0xf1010a8 0x4>;
+		clocks = <&audio_ps>;
+		clock-output-names = "i2s1-ps";
+	};
+
+	mca_ps: mca-ps@f1010e0 {
+		compatible = "apple,s5l8940x-pmgr-clk-gate";
+		#clock-cells = <0>;
+		reg = <0xf1010e0 0x4>;
+		clocks = <&audio_ps>;
+		clock-output-names = "mca-ps";
+	};
+
+	cdma_ps: cdma-ps@f10107c {
+		compatible = "apple,s5l8940x-pmgr-clk-gate";
+		#clock-cells = <0>;
+		reg = <0xf10107c 0x4>;
+		clocks = <&{/clock-24000000}>;
+		clock-output-names = "cdma-ps";
+	};
+
+	/* MCA0, I2S1 (MCLK only), AE2 MCS and ACS, i2s-switch, the PMGR NCO
+	 * bank (7 x 16 bytes at PMGR + 0x2b0), CDMA window 0. */
+	audio: audio-controller@4196000 {
+		compatible = "apple,s5l8955x-audio";
+		reg = <0x4196000 0x1000>, <0x4191000 0x1000>,
+		      <0x41e0000 0x1000>, <0x41a0000 0x1000>,
+		      <0xfa01000 0x1000>, <0xf1002b0 0x70>,
+		      <0x7000000 0x2d000>;
+		reg-names = "mca", "i2s", "mcs", "acs", "switch", "nco", "cdma";
+		clocks = <&mca_ps>, <&i2s1_ps>, <&cdma_ps>;
+		clock-names = "mca", "i2s", "cdma";
+		#clock-cells = <0>;
+		#sound-dai-cells = <0>;
+		/* ADT mca0 dma-channels: TX channel 0x23, request 0xb */
+		apple,dma-channel = <0x23 0xb>;
+		/* PLL4 1026 MHz / 3 / 1, derived from iBoot's clock setup */
+		apple,nco-reference-hz = <342000000>;
+		apple,speaker-amps = <&spk_left>, <&spk_right>;
+	};
+};
+
+&i2c0 {
+	/* ADT audio_speaker0@40 / audio_speaker1@41.  Shared reset GPIO 205
+	 * (0x1905, active low), keep-alive GPIO 206 (0x1906) on the primary.
+	 * speaker-config: the ADT's raw board default, one 20-byte record each
+	 * (no per-unit VPBR/VBST/SRdc calibration applied). */
+	spk_left: amp@40 {
+		compatible = "cirrus,cs35l19";
+		reg = <0x40>;
+		reset-gpios = <&gpio 205 1>;
+		cirrus,keepalive-gpios = <&gpio 206 0>;
+		clocks = <&audio>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left";
+		/* no speaker protection under Linux: cap at -6 dB (192 steps of
+		 * 0.5 dB from -102 dB; 204 = 0 dB, 228 = +12 dB) */
+		cirrus,volume-limit = <192>;
+		apple,speaker-config = [00 26 02 70 6a 80 30 1e 02 04
+					14 8a 8b 10 74 03 05 00 00 40];
+	};
+
+	spk_right: amp@41 {
+		compatible = "cirrus,cs35l19";
+		reg = <0x41>;
+		reset-gpios = <&gpio 205 1>;
+		clocks = <&audio>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right";
+		cirrus,volume-limit = <192>;
+		apple,speaker-config = [00 26 02 70 6a 80 30 1e 02 04
+					14 8a 8b 10 74 03 05 00 00 40];
+	};
+};

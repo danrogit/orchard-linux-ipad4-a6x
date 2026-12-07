@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-2.0
+// Copyright (C) 2026 Danro / danrogit
+/*
+ * p103-gpu.dtsi -- the A6X's PowerVR SGX554MP4, for p103-full.dts.
+ * Driver: re/gpu/apple-sgx-554.patch (apple-sgx, variant "apple,s5l8955x-sgx").
+ *
+ * Every value comes from the P103 ADT (re/gpu-port-a6x.md section 3).
+ *   /arm-io/sgx  reg 0x35100000 (+0x18000 = bcast, master, cores 0-3 banks)
+ *                interrupts 49, clock-gates <64 65> (GFX, GFX-FAST)
+ *   PMGR GFX (id 64) power-state indices 9 and 10, which are 0x3f101024
+ *   (GFX_SYS) and 0x3f101028 (GFX). These are the same registers the A5 uses.
+ *   GFX-FAST (65) has no register. iOS's kext votes it on in
+ *   initSGX (provider vt+0x354) and off in deinit. Linux has no
+ *   equivalent yet. See REPORT.md "needs the device".
+ * No brn_* property in the ADT. The 554 kext sets no SLC bypass erratum
+ * bits, so "apple,brn-31195" is deliberately absent.
+ * The ADT's DVFS values (sgx-duty-*, sgx-*-cycle-scale, sgx-max-power,
+ * sgx-ticks-per-timer 20625) are built into the driver's sgx_554 variant.
+ * The driver does not read them from the DT.
+ *
+ * NOT VERIFIED ON HARDWARE. Do the REPORT.md "first safe experiment" before
+ * letting this node probe (probe reads CORE_ID at +0x4010 after enabling
+ * both clocks: that read is that experiment's step 3).
+ */
+
+&{/soc@30000000} {
+	gfx_sys_ps: gfx-sys-ps@f101024 {
+		compatible = "apple,s5l8940x-pmgr-clk-gate";
+		#clock-cells = <0>;
+		reg = <0xf101024 0x4>;
+		clocks = <&uart_clk>;		/* clock-24000000 */
+		clock-output-names = "gfx_sys_ps";
+	};
+
+	gfx_ps: gfx-ps@f101028 {
+		compatible = "apple,s5l8940x-pmgr-clk-gate";
+		#clock-cells = <0>;
+		reg = <0xf101028 0x4>;
+		clocks = <&uart_clk>;
+		clock-output-names = "gfx_ps";
+	};
+
+	sgx: gpu@5100000 {
+		compatible = "apple,s5l8955x-sgx";
+		reg = <0x5100000 0x18000>;	/* 0x35100000: bank 0 bcast (write-only), 1 master, 2-5 cores */
+		interrupts = <49>;
+		clocks = <&gfx_sys_ps>, <&gfx_ps>;	/* order matters: GFX_SYS first */
+		clock-names = "gfx_sys", "gfx";
+	};
+};
