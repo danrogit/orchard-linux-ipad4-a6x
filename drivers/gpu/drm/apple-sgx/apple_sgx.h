@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Apple S5L8940X (A5) PowerVR SGX543MP2 -- what the hardware side
+ * Apple S5L8940X (A5) PowerVR SGX543MP2, and S5L8955X (A6X) SGX554MP4 -- what
+ * the hardware side
  * (apple_sgx_hw.c: power, MMU, microkernel, queues, debugfs) and the render
  * node (apple_sgx_drm.c) share.
  */
@@ -24,6 +25,8 @@ struct drm_file;
 struct drm_gem_object;
 struct page;
 struct resource;
+struct sgx_variant;
+struct sgx_accel;
 
 /* The register window: six 16 KiB banks -- bank 0 broadcast (write only:
  * a read hangs the bus), bank 1 the master, bank 2 + n core n. */
@@ -158,6 +161,12 @@ struct apple_sgx {
 	unsigned int ncores;
 	u32 core_id, core_rev;
 	bool brn_31195;
+	/* what differs between the SoCs' kexts (apple_sgx_hw.c, by compatible) */
+	const struct sgx_variant *var;
+	u32 clock_khz;			/* HOST_UK_TIMER_CLOCK */
+	/* the render details: where the kernel puts the render context (two
+	 * entries) and the word the microkernel clears when the 3D pass ends */
+	u32 det_ctx0, det_ctx1, det_busy;
 	struct dentry *debugfs;
 	struct mutex lock;
 
@@ -191,7 +200,7 @@ struct apple_sgx {
 	bool quiet;			/* no log line per microkernel command */
 	spinlock_t ccb_lock;		/* the kernel CCB: fbcon may draw from atomic context */
 	spinlock_t blt_lock;		/* one 2D job at a time; also guards boot_result */
-	bool blt_ready, blt_broken, fb_hooked;
+	bool blt_ready, blt_broken, fb_hooked, blt_dumped;
 	struct work_struct boot_work;
 	phys_addr_t fb_pa;
 	u64 *blt_code;			/* CPU side of the code page at GPU 0x1000 */
@@ -203,6 +212,13 @@ struct apple_sgx {
 	/* the render node, and its screen */
 	struct apple_sgx_drm *drm;
 	struct apple_sgx_kms *kms;
+
+	/* staged bring-up (module parameter "stage"; apple_sgx_hw.c) */
+	int stage;			/* 0 idle .. 4 simpledrm's copies */
+	bool powered;			/* the power states are on (stage >= 1) */
+	bool test_ok;			/* stage C's 2D self-test passed */
+	unsigned int blt_rot90;		/* the 2D engine's rot for simpledrm's 90 */
+	struct sgx_accel *accel;	/* stage D: simpledrm's turned copy */
 };
 
 /* apple_sgx_hw.c */

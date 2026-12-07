@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Danro / danrogit
 /*
  * Apple S5L8940X (A5) PowerVR SGX543MP2 -- the hardware side: power-on,
  * register access, the GPU's MMU, the microkernel, its queues, the 2D
@@ -46,6 +47,16 @@
  * build takes it out of the user's own IPSW (scripts/extract-sgx-firmware.py)
  * into /lib/firmware/apple/sgx543.fw, and the offsets below are for that
  * exact 12H321 build, which the script checks by hash.
+ *
+ * The A6X (iPad 4, "apple,s5l8955x-sgx") has an SGX554MP4 and iOS 8.4.1's
+ * IMGSGX554.kext, class SGXDriver554, at 0x80b81000 in the 12H321 P103
+ * kernelcache.  Its code is the same driver built for another core: every
+ * function pairs with SGXDriver543's.  What differs is in struct sgx_variant
+ * below; each value was taken from running the 554 kext's own setup
+ * (0x80b8b540) and initSGX (0x80b84abc) under unicorn, the same harness
+ * reproducing every 543 value this file had (re/gpu/REPORT.md).  Its
+ * microkernel is apple/sgx554.fw ("SGX554FW", extract-sgx554-firmware.py).
+ * NOTHING of the 554 path has run on hardware yet.
  */
 
 #include <linux/bits.h>
@@ -67,6 +78,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
@@ -77,6 +89,9 @@
 #include <linux/vmalloc.h>
 #include <linux/vt_kern.h>
 #include <linux/workqueue.h>
+
+#include <drm/drm_rect.h>
+#include <drm/simpledrm_accel.h>
 
 #include "apple_sgx.h"
 
@@ -271,13 +286,70 @@ static const struct {
 
 enum { SRC_ZERO, SRC_DATA, SRC_CONST };
 
-static const struct sgx_buf_desc {
+/*
+ * Per SoC.  "543" is the A5's (every value as this driver always had it),
+ * "554" the A6X's: IMGSGX554 in the 12H321 P103 kernelcache, addresses in
+ * brackets.  Microkernel offsets (uk_*) are from the start of the
+ * microkernel (code buffer + UK_START), as in uk_handlers.
+ */
+struct sgx_uk_limm {
+	u16 off;			/* the LIMM's first word, into the microkernel */
+	u8 kind;			/* LIMM_* */
+	u8 buf;				/* enum sgx_buf_id, for LIMM_VA* */
+	u32 imm;			/* for LIMM_CONST */
+};
+enum { LIMM_END, LIMM_CONST, LIMM_VA, LIMM_VA_SHR4, LIMM_VA_AL16 };
+
+struct sgx_variant {
+	const char *name;		/* "SGX543" */
+	u16 core_id;			/* CORE_ID[31:16]; 0: not known, not checked */
+	u8 cores_add;			/* ncores = CORE_ID[11:8] + this */
+	bool per_core_clkgate;		/* CLKGATECTL/2 per core bank, not broadcast */
+	bool master_core_both;		/* MASTER_CORE = (n - 1) | (n - 1) << 4 */
+	bool bif_mmu_ctrl;		/* MASTER/core BIF_MMU_CTRL = 2 */
+	bool uk_tables;			/* tab 774/784/78c, idx 77c, 794-7a0, USE_CODE_BASE 1 */
+	bool reg_ab8;			/* writes 0 to 0xab8 */
+	u32 slc_ctrl;			/* MASTER_SLC_CTRL */
+	u32 reg_804, reg_a74;
+	u32 clock_khz;			/* default HOST_UK_TIMER_CLOCK */
+	/* the firmware file */
+	const char *fw_name, *fw_magic;
+	u32 fw_data_size, fw_const_size;
+	u32 uk_code_off, uk_code_size, uk_code2_off, uk_code2_size;
+	u32 uk_boot_off, uk_boot_size;
+	u32 entry_core0, entry_others;	/* into the boot program (0x80bfa068/c) */
+	u32 boot_core0_word, boot_core0_target, boot_others_word;
+	u32 handlers[5];		/* enum sgx_cmd_type order */
+	const struct sgx_uk_limm *limm;
+	/* microkernel entry points the PDS programs name */
+	u32 pds_6e8, pds_6f0[5], pds_6f8[4];
+	const struct sgx_buf_desc *bufs;
+	/* the 0x740 block: where the 750 buffer, the page directory, the 768
+	 * buffer and the duty-cycle parameters go */
+	u32 c740_750, c740_pd, c740_768, c740_10, c740_duty;
+	u32 duty[10];			/* KI KL KP compute texture bif 1/KL 0.8 FN FI */
+	u32 duty_ticks;			/* sgx-ticks-per-timer, after duty[] (554 only) */
+	u32 host_98;			/* host +0x98 / +0x9c */
+	u32 tq_shift;			/* transfer command: +0xa0.. fields move by this */
+	u32 tq_tail;			/* where the kext's strd puts {payload +8, 0x1800000} */
+	u32 pbe_r0;			/* the 2D emit program's PBE state word 0, linear */
+	u32 det_ctx0, det_ctx1, det_busy;
+	/* bring-up: what a read of an address nothing answers at returns on
+	 * this SoC (0: not known), and whether the driver does everything at
+	 * probe as it always did (stage param -1) or nothing until asked */
+	u32 dead_bus;
+	bool legacy_full;
+};
+
+struct sgx_buf_desc {
 	const char *name;
-	u32 size, align;
+	u32 size, align;	/* size 0: this SoC's microkernel has no such buffer */
 	u8 src;
 	u8 pte;			/* PTE_RO, PTE_SHARED or 0 */
 	u32 off;		/* into __data or __const */
-} sgx_buf_descs[B_NUM] = {
+};
+
+static const struct sgx_buf_desc sgx_buf_descs_543[B_NUM] = {
 	/* 0x80bf9754, the loader */
 	[B_CODE]	= { "code 6d4",	UK_START + UK_CODE_SIZE, 0x1000, SRC_ZERO, PTE_RO },
 	[B_PDS_6D8]	= { "pds 6d8",	0x18,	0x1000, SRC_CONST, PTE_SHARED, 0x084 },
@@ -315,12 +387,168 @@ static const struct sgx_buf_desc {
 	[B_BLT_PARAM]	= { "blt param", 0x8000, SZ_1M, SRC_ZERO, PTE_CC },
 };
 
+/* IMGSGX554: the loader (0x80b8ae58) and setup (0x80b8b540) allocate only
+ * these; there are no tables and no 794-7a0 buffers (the kext's alloc,
+ * 0x80b8ad58, has no other callers in setup).  Sizes, alignment, heap and
+ * source offsets as the emulated kext passed them. */
+static const struct sgx_buf_desc sgx_buf_descs_554[B_NUM] = {
+	[B_CODE]	= { "code 6d4",	UK_START + 0x11558, 0x1000, SRC_ZERO, PTE_RO },
+	[B_PDS_6D8]	= { "pds 6d8",	0x18,	0x1000, SRC_CONST, PTE_SHARED, 0x084 },
+	[B_PDS_6E0]	= { "pds 6e0",	0x38,	0x1000, SRC_CONST, PTE_SHARED, 0x09c },
+	[B_PDS_6E8]	= { "pds 6e8",	0x18,	0x1000, SRC_CONST, PTE_SHARED, 0x0d4 },
+	[B_PDS_6F0]	= { "pds 6f0",	0x134,	0x1000, SRC_CONST, PTE_SHARED, 0x0ec },
+	[B_PDS_6F8]	= { "pds 6f8",	0x9c,	0x1000, SRC_CONST, PTE_SHARED, 0x220 },
+	[B_CODE2]	= { "code 700",	0x3dc8,	0x1000, SRC_DATA, PTE_RO, 0x115b8 },
+	[B_PDS_704]	= { "pds 704",	0x44,	0x1000, SRC_CONST, PTE_SHARED, 0x2bc },
+	[B_740]		= { "ctl 740",	0x19c,	0x1000, SRC_ZERO, PTE_SHARED },
+	[B_HOST]	= { "host 748",	0xec,	0x1000, SRC_ZERO, PTE_SHARED },
+	[B_750]		= { "750",	0x2000,	0x1000, SRC_ZERO, PTE_SHARED },
+	[B_758]		= { "758",	8,	0x1000, SRC_ZERO, PTE_SHARED },
+	[B_KICKER]	= { "kicker 760", 0x1000, 0x1000, SRC_ZERO, PTE_SHARED },
+	[B_768]		= { "768",	0x1500c, 0x1000, SRC_ZERO, PTE_SHARED },
+	[B_TAB_784]	= { "-" }, [B_TAB_78C] = { "-" }, [B_TAB_774] = { "-" },
+	[B_IDX_77C]	= { "-" }, [B_794] = { "-" }, [B_798] = { "-" },
+	[B_79C]		= { "-" }, [B_7A0] = { "-" },
+	[B_TQ_CTX]	= { "tq ctx",	0x24,	0x1000, SRC_ZERO, PTE_SHARED },
+	[B_TQ_CCB]	= { "tq ccb",	0x10000, 0x1000, SRC_ZERO, PTE_SHARED },
+	[B_TQ_CTL]	= { "tq ctl",	8,	0x1000, SRC_ZERO, PTE_SHARED },
+	[B_R_CTX]	= { "r ctx",	0x40,	0x1000, SRC_ZERO, PTE_SHARED },
+	[B_R_CCB]	= { "r ccb",	0x10000, 0x1000, SRC_ZERO, PTE_SHARED },
+	[B_R_CTL]	= { "r ctl",	8,	0x1000, SRC_ZERO, PTE_SHARED },
+	[B_SCRATCH]	= { "scratch",	0x1000,	0x1000, SRC_ZERO, PTE_SHARED },
+	[B_BLT_BLOCK]	= { "blt pds",	0x1000,	0x1000, SRC_ZERO, PTE_CC },
+	[B_BLT_PARAM]	= { "blt param", 0x8000, SZ_1M, SRC_ZERO, PTE_CC },
+};
+
+/* The microkernel's LIMMs that carry addresses and constants. */
+static const struct sgx_uk_limm sgx_limm_543[] = {
+	{ 0x0000, LIMM_CONST, 0, 0x01001000 }, { 0x0058, LIMM_CONST, 0, 0x00800900 },
+	{ 0x00f0, LIMM_CONST, 0, 7 }, { 0x7f98, LIMM_CONST, 0, 0x02800900 },
+	{ 0x86c8, LIMM_CONST, 0, 0x02800900 },
+	{ 0x0010, LIMM_VA_SHR4, B_PDS_6E0 }, { 0x0018, LIMM_VA, B_740 },
+	{ 0x0060, LIMM_VA_SHR4, B_PDS_6E8 }, { 0x00e0, LIMM_VA_AL16, B_PDS_6F0 },
+	{ 0x02b0, LIMM_VA, B_7A0 }, { 0x0340, LIMM_VA, B_79C }, { 0x0390, LIMM_VA, B_794 },
+	{ 0x03b0, LIMM_VA, B_798 }, { 0x0588, LIMM_VA, B_TAB_774 },
+	{ 0x7fb0, LIMM_VA_SHR4, B_PDS_6F8 }, { 0x86e0, LIMM_VA_SHR4, B_PDS_6F8 },
+	{ }
+};
+
+/* 554: the code buffer after the emulated setup, against the blob: these
+ * eleven pairs and nothing else changed (0x80b8b7d4-0x80b8ba0a). */
+static const struct sgx_uk_limm sgx_limm_554[] = {
+	{ 0x0000, LIMM_CONST, 0, 0x01001000 }, { 0x0058, LIMM_CONST, 0, 0x00800900 },
+	{ 0x00d0, LIMM_CONST, 0, 6 }, { 0x7ce8, LIMM_CONST, 0, 0x02800900 },
+	{ 0x8418, LIMM_CONST, 0, 0x02800900 },
+	{ 0x0010, LIMM_VA_SHR4, B_PDS_6E0 }, { 0x0018, LIMM_VA, B_740 },
+	{ 0x0060, LIMM_VA_SHR4, B_PDS_6E8 }, { 0x00c0, LIMM_VA_AL16, B_PDS_6F0 },
+	{ 0x7d00, LIMM_VA_SHR4, B_PDS_6F8 }, { 0x8430, LIMM_VA_SHR4, B_PDS_6F8 },
+	{ }
+};
+
+static const struct sgx_variant sgx_543 = {
+	.name = "SGX543", .core_id = SGX_ID_543, .cores_add = 0,
+	.bif_mmu_ctrl = true, .uk_tables = true,
+	.slc_ctrl = SGX_SLC_CTRL_VAL, .reg_804 = 0x5e0, .reg_a74 = 0x0da08200,
+	.clock_khz = SGX_CLOCK_KHZ,
+	.fw_name = SGX_FW_NAME, .fw_magic = "SGX543FW",
+	.fw_data_size = SGX_FW_DATA_SIZE, .fw_const_size = SGX_FW_CONST_SIZE,
+	.uk_code_off = UK_CODE_OFF, .uk_code_size = UK_CODE_SIZE,
+	.uk_code2_off = UK_CODE2_OFF, .uk_code2_size = UK_CODE2_SIZE,
+	.uk_boot_off = UK_BOOT_OFF, .uk_boot_size = UK_BOOT_SIZE,
+	.entry_core0 = UK_ENTRY_CORE0, .entry_others = UK_ENTRY_OTHERS,
+	.boot_core0_word = 0x70, .boot_core0_target = 0x9d40, .boot_others_word = 0x240,
+	.handlers = { 0x1fa8, 0x1bf0, 0x1e80, 0x21d0, 0x21d8 },
+	.limm = sgx_limm_543,
+	.pds_6e8 = 0xc0, .pds_6f0 = { 0x10d20, 0xd0d0, 0x4340, 0xac50, 0x1470 },
+	.pds_6f8 = { 0xd3f0, 0x4510, 0x11190, 0xad20 },
+	.bufs = sgx_buf_descs_543,
+	.c740_750 = 0xf4, .c740_pd = 0xf8, .c740_768 = 0x154, .c740_10 = 0xe0,
+	.c740_duty = 0xb0,
+	/* iOS's defaults: the P105 ADT has no sgx-duty-* (SGXDriver543::start
+	 * 0x80bf1e32-, copied at 0x80bfa908-) */
+	.duty = { 0x3aba40d9, 0x44af0000, 0x3f628c7a, 0x42451141, 0x41c2f9f9,
+		  0x428c79f8, 0x3a3b3ee7, 0x3f4ccccd, 0x3f7f9724, 0x3ad1b717 },
+	.host_98 = 0x44af2000,
+	.tq_shift = 0,
+	.tq_tail = 0x104,		/* strd r0, r1, [r8, #0x104] (0x80bfd2d8) */
+	.pbe_r0 = 0x00110000,
+	.det_ctx0 = 0x20, .det_ctx1 = 0xa4, .det_busy = 0x24,
+	.legacy_full = true,
+};
+
+/*
+ * SGX554MP4 (A6X).  start() (0x80b82600) counts cores as CORE_ID[11:8] + 1,
+ * the 543 kext as CORE_ID[11:8].  initSGX writes CLKGATECTL/CLKGATECTL2 into
+ * each core's bank (0x80b84890), SLC_CTRL 0x44ce00 and the bypass word
+ * without any erratum bits (0x80b84c92-0x80b84ca6), never BIF_MMU_CTRL, and
+ * 0x804/0xa74/0xab8 differently (0x80b84dbc-0x80b84ddc).  The duty values
+ * are the P103 ADT's (sgx-duty-KI ... sgx-ticks-per-timer), laid out as
+ * the state fill puts them (0x80b8bbd4-0x80b8bc2a); duty management itself
+ * stays off (host +0x94 = 0), as on the A5.
+ */
+static const struct sgx_variant sgx_554 = {
+	/* measured on P103 (2026-12-06): MASTER_CORE_ID 0x011a4301 (4 cores:
+	 * bits 11:8 = 3, plus one), MASTER_CORE_REVISION 0x00010205 (1.2.5),
+	 * MASTER_CORE 0x73 at power-on; a read of nothing (0x38000000) gives
+	 * 0x0015006b. */
+	.name = "SGX554", .core_id = 0x011a, .cores_add = 1,
+	.dead_bus = 0x0015006b,
+	.per_core_clkgate = true, .master_core_both = true, .reg_ab8 = true,
+	.slc_ctrl = 0x0044ce00, .reg_804 = 0xc00, .reg_a74 = 0x11a08200,
+	/* NOT MEASURED: the A6X GPU clock.  iOS takes it from the clock
+	 * provider ("hclk") at run time; measure it the way p105-gpu.md did
+	 * ("The GPU's clock, measured") and set apple_sgx.clock_khz. */
+	.clock_khz = 266000,
+	.fw_name = "apple/sgx554.fw", .fw_magic = "SGX554FW",
+	.fw_data_size = 0x15574, .fw_const_size = 0x300,
+	.uk_code_off = 0x60, .uk_code_size = 0x11558,
+	.uk_code2_off = 0x115b8, .uk_code2_size = 0x3dc8,
+	.uk_boot_off = 0x15380, .uk_boot_size = 0x148,
+	.entry_core0 = 0x40, .entry_others = 0x140,	/* 0x80b8b528, 0x80b8b52c */
+	.boot_core0_word = 0x60, .boot_core0_target = 0x9a80, .boot_others_word = 0x140,
+	/* this+0x72c..0x73c as setup computes them (0x80b8b7aa-0x80b8b7d0) */
+	.handlers = { 0x1a38, 0x1680, 0x1910, 0x1c60, 0x1c68 },
+	.limm = sgx_limm_554,
+	.pds_6e8 = 0xa0, .pds_6f0 = { 0x10640, 0xca90, 0x3dd0, 0xa9b0, 0xf50 },
+	.pds_6f8 = { 0xcdb0, 0x3fa0, 0x107f0, 0xaa80 },
+	.bufs = sgx_buf_descs_554,
+	.c740_750 = 0xf0, .c740_pd = 0xf4, .c740_768 = 0x14c, .c740_10 = 0xdc,
+	.c740_duty = 0xac,
+	.duty = { 0x3ad1b717, 0x44d34000, 0x3f800000, 0x429665ab, 0x41ec9ce3,
+		  0x42a901c8, 0x3a1b1d63, 0x3f4ccccd, 0x3f7f9724, 0x3ad1b717 },
+	.duty_ticks = 20625,
+	.host_98 = 0x44d34000,				/* sgx-max-power */
+	/* IMGSGXTQChannel's command (0x80b8e27c): +0xa0.. at +0xac.. */
+	.tq_shift = 0xc,
+	/* strd r0, r1, [r8, #0x114] (0x80b8e3bc): this pair moved by 0x10,
+	 * not 0xc.  +0x114 is the payload's word 2 -- non-zero: a second
+	 * register chunk (+0x84..) follows -- and +0x118 is 0x1800000.  gpu1
+	 * put 0x1800000 at +0x114: every 2D job hung (lockups 1). */
+	.tq_tail = 0x114,
+	/* the pixel back end's state word for a linear surface: bits 8-16 are
+	 * the pixels a tile writes, 0x80 on the 554 (0x100 on the 543).  From
+	 * an iOS 8.4.1 capture on the iPad 4 (Project-Cascadia PR #80,
+	 * docs/research/p102-gpu.md, 2026-11-16).  With the 543's word every
+	 * job finished and wrote nothing (gpu2 stage C, 2026-12-07). */
+	.pbe_r0 = 0x00108000,
+	/* 0x80b88f80: the context at +0x18 and +0x9c; +0x1c by the same
+	 * shift (not yet seen on hardware) */
+	.det_ctx0 = 0x18, .det_ctx1 = 0x9c, .det_busy = 0x1c,
+	.legacy_full = false,
+};
+
 /* A clock-gating mode, as iOS writes it into every 2-bit field: 1 keeps the
  * clock on, 2 lets the hardware gate it.  iOS uses 2 when auto clock gating
  * is enabled; bring-up wants 1. */
 static unsigned int clock_mode = 1;
 module_param(clock_mode, uint, 0444);
 MODULE_PARM_DESC(clock_mode, "SGX clock gating: 1 = always on (default), 2 = automatic");
+
+/* The microkernel's timer clock, kHz (HOST_UK_TIMER_CLOCK); 0: the SoC's
+ * default (A5: 256500, measured; A6X: a guess until measured). */
+static unsigned int clock_khz;
+module_param(clock_khz, uint, 0444);
+MODULE_PARM_DESC(clock_khz, "SGX core clock in kHz for the microkernel's timer (0 = SoC default)");
 
 /* The interrupt is taken only when asked for, from the next microkernel
  * boot on.  It is the microkernel's SW_EVENT, two a render (2026-11-12),
@@ -414,6 +642,8 @@ static void sgx_init(struct apple_sgx *sgx)
 	static const u8 master2[] = { 2, 4, 6, 8 };
 	unsigned int m = clock_mode, i;
 	u32 cores = 0, bypass = SGX_SLC_BYPASS_VAL;
+	const struct sgx_variant *var = sgx->var;
+	u32 last = sgx->ncores - 1;
 
 	for (i = 0; i < sgx->ncores; i++)
 		cores |= m << (2 * i);
@@ -421,8 +651,9 @@ static void sgx_init(struct apple_sgx *sgx)
 		bypass |= SGX_SLC_BYPASS_BRN_31195;
 
 	/* Which cores exist, and the master's and each core's clocks.  The
-	 * cores have no clock until MASTER_CLKGATECTL gives them one. */
-	sgx_write(sgx, SGX_MASTER_CORE, sgx->ncores - 1);
+	 * cores have no clock until MASTER_CLKGATECTL gives them one.  (554:
+	 * the count in both nibbles, 0x80b84c2c-0x80b84c3a.) */
+	sgx_write(sgx, SGX_MASTER_CORE, var->master_core_both ? last | last << 4 : last);
 	sgx_write(sgx, SGX_MASTER_CLKGATECTL2,
 		  sgx_modes(m, master2, ARRAY_SIZE(master2)) | 1);
 	sgx_write(sgx, SGX_MASTER_CLKGATECTL, cores);
@@ -430,19 +661,30 @@ static void sgx_init(struct apple_sgx *sgx)
 	/* Reset, with the system-level cache set up while it is held. */
 	sgx_write(sgx, SGX_MASTER_SOFT_RESET,
 		  SGX_MASTER_RESET_ALL | GENMASK(sgx->ncores - 1, 0));
-	sgx_write(sgx, SGX_MASTER_SLC_CTRL, SGX_SLC_CTRL_VAL);
+	sgx_write(sgx, SGX_MASTER_SLC_CTRL, var->slc_ctrl);
 	sgx_write(sgx, SGX_MASTER_SLC_CTRL_BYPASS, bypass);
 	sgx_write(sgx, SGX_MASTER_SOFT_RESET, 0);
 	/* The DDK waits 100 SGX clocks here: 1 us at ~100 MHz. */
 	udelay(10);
 
-	/* Every core's module clocks, through the broadcast bank.  Bit 28
-	 * (SYSTEM_CLKG) goes with mode 1 only, as iOS has it. */
-	sgx_write(sgx, SGX_BCAST + SGX_CLKGATECTL,
-		  sgx_modes(m, ctl, ARRAY_SIZE(ctl)) |
-		  (m == 1 ? BIT(28) : 0));
-	sgx_write(sgx, SGX_BCAST + SGX_CLKGATECTL2,
-		  sgx_modes(m, ctl2, ARRAY_SIZE(ctl2)));
+	/* Every core's module clocks, through the broadcast bank (543) or
+	 * each core's own (554, 0x80b84908-0x80b84924: the same values).  Bit
+	 * 28 (SYSTEM_CLKG) goes with mode 1 only, as iOS has it. */
+	if (var->per_core_clkgate) {
+		for (i = 0; i < sgx->ncores; i++) {
+			sgx_write(sgx, SGX_CORE(i) + SGX_CLKGATECTL,
+				  sgx_modes(m, ctl, ARRAY_SIZE(ctl)) |
+				  (m == 1 ? BIT(28) : 0));
+			sgx_write(sgx, SGX_CORE(i) + SGX_CLKGATECTL2,
+				  sgx_modes(m, ctl2, ARRAY_SIZE(ctl2)));
+		}
+	} else {
+		sgx_write(sgx, SGX_BCAST + SGX_CLKGATECTL,
+			  sgx_modes(m, ctl, ARRAY_SIZE(ctl)) |
+			  (m == 1 ? BIT(28) : 0));
+		sgx_write(sgx, SGX_BCAST + SGX_CLKGATECTL2,
+			  sgx_modes(m, ctl2, ARRAY_SIZE(ctl2)));
+	}
 	sgx_write(sgx, SGX_BCAST + SGX_REG_310, 1);
 }
 
@@ -495,10 +737,12 @@ void apple_sgx_mmu_unmap(struct apple_sgx *sgx, u32 va, size_t size)
 
 static int sgx_buf_alloc(struct apple_sgx *sgx, enum sgx_buf_id id)
 {
-	const struct sgx_buf_desc *d = &sgx_buf_descs[id];
+	const struct sgx_buf_desc *d = &sgx->var->bufs[id];
 	struct sgx_buf *b = &sgx->buf[id];
 	int ret;
 
+	if (!d->size)		/* not in this SoC's microkernel */
+		return 0;
 	b->size = ALIGN(d->size, SGX_PAGE_SIZE);
 	b->cpu = dmam_alloc_coherent(sgx->dev, b->size, &b->dma, GFP_KERNEL);
 	if (!b->cpu)
@@ -555,51 +799,57 @@ static u32 uk_at(struct apple_sgx *sgx, u32 off)
 	return sgx->buf[B_CODE].va + UK_START + off;
 }
 
+static void uk_apply_limms(struct apple_sgx *sgx, u32 *uk)
+{
+	const struct sgx_uk_limm *l;
+
+	for (l = sgx->var->limm; l->kind != LIMM_END; l++) {
+		u32 va = sgx->buf[l->buf].va, imm;
+
+		switch (l->kind) {
+		case LIMM_CONST:	imm = l->imm; break;
+		case LIMM_VA:		imm = va; break;
+		case LIMM_VA_SHR4:	imm = va >> 4; break;
+		default:		imm = va & ~0xfu; break;
+		}
+		uk_set_limm(uk + l->off / 4, imm);
+	}
+}
+
 static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 {
 	struct sgx_buf *b = sgx->buf;
+	const struct sgx_variant *var = sgx->var;
 	u32 *code = b[B_CODE].cpu, *uk = code + UK_START / 4;
 	u32 *pds, *t, i;
-	static const struct { u32 off; u32 imm; } consts[] = {
-		{ 0x0000, 0x01001000 }, { 0x0058, 0x00800900 }, { 0x00f0, 7 },
-		{ 0x7f98, 0x02800900 }, { 0x86c8, 0x02800900 },
-	};
 
 	/* Contents, as the loader and setup leave them. */
 	for (i = 0; i < B_NUM; i++) {
-		const struct sgx_buf_desc *d = &sgx_buf_descs[i];
+		const struct sgx_buf_desc *d = &var->bufs[i];
 
+		if (!d->size)
+			continue;
 		memset(b[i].cpu, 0, b[i].size);
 		if (d->src == SRC_DATA)
 			memcpy(b[i].cpu, data + d->off, d->size);
 		else if (d->src == SRC_CONST)
 			memcpy(b[i].cpu, cnst + d->off, d->size);
 	}
-	memcpy(code, data + UK_BOOT_OFF, UK_BOOT_SIZE);
-	memcpy(uk, data + UK_CODE_OFF, UK_CODE_SIZE);
-	for (i = 0; i < 24; i++)
-		b[B_IDX_77C].cpu[i] = i;
+	memcpy(code, data + var->uk_boot_off, var->uk_boot_size);
+	memcpy(uk, data + var->uk_code_off, var->uk_code_size);
+	if (var->uk_tables)
+		for (i = 0; i < 24; i++)
+			b[B_IDX_77C].cpu[i] = i;
 
 	/* The microkernel's LIMMs that carry addresses and constants
-	 * (0x80bfa4e0-0x80bfa72c, 0x80bfac20-0x80bfad1c, 0x80bfae48-). */
-	for (i = 0; i < ARRAY_SIZE(consts); i++)
-		uk_set_limm(uk + consts[i].off / 4, consts[i].imm);
-	uk_set_limm(uk + 0x010 / 4, b[B_PDS_6E0].va >> 4);
-	uk_set_limm(uk + 0x018 / 4, b[B_740].va);
-	uk_set_limm(uk + 0x060 / 4, b[B_PDS_6E8].va >> 4);
-	uk_set_limm(uk + 0x0e0 / 4, b[B_PDS_6F0].va & ~0xfu);
-	uk_set_limm(uk + 0x2b0 / 4, b[B_7A0].va);
-	uk_set_limm(uk + 0x340 / 4, b[B_79C].va);
-	uk_set_limm(uk + 0x390 / 4, b[B_794].va);
-	uk_set_limm(uk + 0x3b0 / 4, b[B_798].va);
-	uk_set_limm(uk + 0x588 / 4, b[B_TAB_774].va);
-	uk_set_limm(uk + 0x7fb0 / 4, b[B_PDS_6F8].va >> 4);
-	uk_set_limm(uk + 0x86e0 / 4, b[B_PDS_6F8].va >> 4);
+	 * (543: 0x80bfa4e0-0x80bfa72c, 0x80bfac20-0x80bfad1c, 0x80bfae48-). */
+	uk_apply_limms(sgx, uk);
 
 	/* The boot program: where core 0 continues in the microkernel, and
 	 * where the others go into the second code buffer. */
-	code[0x70 / 4] |= ((UK_START + 0x9d40) >> 3) & 0xfffff;
-	code[0x240 / 4] |= ((b[B_CODE2].va + 0x70 - b[B_CODE].va) >> 3) & 0xfffff;
+	code[var->boot_core0_word / 4] |= ((UK_START + var->boot_core0_target) >> 3) & 0xfffff;
+	code[var->boot_others_word / 4] |=
+		((b[B_CODE2].va + 0x70 - b[B_CODE].va) >> 3) & 0xfffff;
 
 	/* The PDS programs, pointed at microkernel entry points (0x80bfaa6a-). */
 	pds = b[B_PDS_6D8].cpu;
@@ -613,34 +863,34 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	pds[4] = uk_use(sgx, uk_at(sgx, 0x90));
 	pds[5] = 1;
 	pds = b[B_PDS_6E8].cpu;
-	pds[0] = uk_use(sgx, uk_at(sgx, 0xc0));
+	pds[0] = uk_use(sgx, uk_at(sgx, var->pds_6e8));
 	pds[1] = 1;
 	pds[2] = 0;
 	pds = b[B_PDS_6F0].cpu;
 	pds[0] = 0;
 	pds[1] = 0x100;
-	pds[2] = uk_use(sgx, uk_at(sgx, 0x10d20));
-	pds[3] = uk_use(sgx, uk_at(sgx, 0xd0d0));
+	pds[2] = uk_use(sgx, uk_at(sgx, var->pds_6f0[0]));
+	pds[3] = uk_use(sgx, uk_at(sgx, var->pds_6f0[1]));
 	pds[4] = 0x200;
-	pds[6] = uk_use(sgx, uk_at(sgx, 0x4340));
-	pds[7] = uk_use(sgx, uk_at(sgx, 0xac50));
+	pds[6] = uk_use(sgx, uk_at(sgx, var->pds_6f0[2]));
+	pds[7] = uk_use(sgx, uk_at(sgx, var->pds_6f0[3]));
 	pds[8] = 1;
 	pds[9] = 0;
-	pds[10] = uk_use(sgx, uk_at(sgx, 0x1470));
+	pds[10] = uk_use(sgx, uk_at(sgx, var->pds_6f0[4]));
 	pds = b[B_PDS_6F8].cpu;
 	pds[0] = 0;
 	pds[1] = 0x200;
 	pds[2] = 0;
 	pds[3] = 0x8000f;
-	pds[4] = uk_use(sgx, uk_at(sgx, 0xd3f0));
+	pds[4] = uk_use(sgx, uk_at(sgx, var->pds_6f8[0]));
 	pds[5] = 1;
 	pds[6] = 0x240100;
 	pds[7] = 0x420000;
-	pds[8] = uk_use(sgx, uk_at(sgx, 0x4510));
+	pds[8] = uk_use(sgx, uk_at(sgx, var->pds_6f8[1]));
 	pds[9] = 1;
-	pds[12] = uk_use(sgx, uk_at(sgx, 0x11190));
+	pds[12] = uk_use(sgx, uk_at(sgx, var->pds_6f8[2]));
 	pds[13] = 1;
-	pds[16] = uk_use(sgx, uk_at(sgx, 0xad20));
+	pds[16] = uk_use(sgx, uk_at(sgx, var->pds_6f8[3]));
 	pds[17] = 1;
 	pds = b[B_PDS_704].cpu;
 	pds[0] = 0;
@@ -651,16 +901,19 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	pds[8] = uk_use(sgx, b[B_CODE2].va + 0x30) | 0x8000000;
 	pds[9] = 1;
 
-	/* The blob's tables, linked up (0x80bfadde-0x80bfae20). */
-	t = b[B_TAB_774].cpu;
-	t[0] |= b[B_TAB_784].va >> 4;
-	t[5] |= (b[B_TAB_784].va + 0x50) >> 4;
-	t[7] |= (b[B_TAB_784].va + 0xa0) >> 4;
-	t[3] |= b[B_IDX_77C].va;
-	t = b[B_TAB_784].cpu;
-	t[0x20 / 4] = 0x1000001;
-	t[0x70 / 4] = 0x1000101;
-	t[0xc0 / 4] = 0x1000231;
+	/* The blob's tables, linked up (0x80bfadde-0x80bfae20; the 554's
+	 * microkernel has none). */
+	if (var->uk_tables) {
+		t = b[B_TAB_774].cpu;
+		t[0] |= b[B_TAB_784].va >> 4;
+		t[5] |= (b[B_TAB_784].va + 0x50) >> 4;
+		t[7] |= (b[B_TAB_784].va + 0xa0) >> 4;
+		t[3] |= b[B_IDX_77C].va;
+		t = b[B_TAB_784].cpu;
+		t[0x20 / 4] = 0x1000001;
+		t[0x70 / 4] = 0x1000101;
+		t[0xc0 / 4] = 0x1000231;
+	}
 
 	/* The block the microkernel finds through the LIMM at +0x18: the other
 	 * buffers and the page directory (0x80bfa898-).  The timing and duty
@@ -671,23 +924,19 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	t[1] = b[B_HOST].va;
 	t[2] = b[B_758].va;
 	t[0x14 / 4] = 2;
-	/* iOS's defaults when the ADT has no sgx-duty-* / sgx-*-scale /
-	 * sgx-ticks-per-timer properties, which this one has not
-	 * (SGXDriver543::start 0x80bf1e32-, copied here at 0x80bfa908-). */
-	t[0xb0 / 4] = 0x3aba40d9;	/* this+0x84c */
-	t[0xb4 / 4] = 0x44af0000;	/* this+0x850, 1400.0 */
-	t[0xb8 / 4] = 0x3f628c7a;	/* this+0x854 */
-	t[0xbc / 4] = 0x42451141;	/* this+0x844 */
-	t[0xc0 / 4] = 0x41c2f9f9;	/* this+0x840 */
-	t[0xc4 / 4] = 0x428c79f8;	/* this+0x83c */
-	t[0xc8 / 4] = 0x3a3b3ee7;	/* 1 / 1400.0 */
-	t[0xcc / 4] = 0x3f4ccccd;
-	t[0xd0 / 4] = 0x3f7f9724;	/* this+0x858 */
-	t[0xd4 / 4] = 0x3ad1b717;	/* this+0x85c */
-	t[0xe0 / 4] = 0x10;
-	t[0xf4 / 4] = b[B_750].va;
-	t[0xf8 / 4] = lower_32_bits(sgx->pd_dma);
-	t[0x154 / 4] = b[B_768].va;
+	/* The duty-cycle parameters: sgx-duty-KI, -KL, -KP, the compute,
+	 * texture and BIF cycle scales, 1 / KL, 0.8, -FN, -FI (543: iOS's
+	 * defaults, the P105 ADT has none -- SGXDriver543::start 0x80bf1e32-,
+	 * copied at 0x80bfa908-; 554: the P103 ADT's, 0x80b8bbd4-), and on the
+	 * 554 sgx-ticks-per-timer after them. */
+	for (i = 0; i < ARRAY_SIZE(var->duty); i++)
+		t[var->c740_duty / 4 + i] = var->duty[i];
+	if (var->duty_ticks)
+		t[var->c740_duty / 4 + ARRAY_SIZE(var->duty)] = var->duty_ticks;
+	t[var->c740_10 / 4] = 0x10;
+	t[var->c740_750 / 4] = b[B_750].va;
+	t[var->c740_pd / 4] = lower_32_bits(sgx->pd_dma);
+	t[var->c740_768 / 4] = b[B_768].va;
 
 	/* The transfer queue's hardware context (0x80bfd074): valid, the
 	 * channel's number (this+0x34, set by the base class; 0 here), the
@@ -714,9 +963,9 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	 * management stay off (sample rate 0, enable byte 0). */
 	t = b[B_HOST].cpu;
 	t[HOST_HWR_SAMPLE_RATE] = 0x10;
-	t[HOST_UK_TIMER_CLOCK] = SGX_CLOCK_KHZ;
-	t[0x98 / 4] = 0x44af2000;	/* this+0x848, 1401.0 */
-	t[0x9c / 4] = 0x44af2000;
+	t[HOST_UK_TIMER_CLOCK] = sgx->clock_khz;
+	t[0x98 / 4] = var->host_98;	/* 543: this+0x848, 1401.0; 554: sgx-max-power */
+	t[0x9c / 4] = var->host_98;
 
 	/* Everything above is in write-combined memory; it has to be out
 	 * before the GPU is told to look. */
@@ -748,9 +997,12 @@ static void sgx_uk_regs(struct apple_sgx *sgx)
 	sgx_write(sgx, SGX_BCAST + SGX_BIF_TILE1, 0xbeffe00);	/* 0xe0000000-0xefffffff */
 	sgx_write(sgx, SGX_BCAST + SGX_BIF_TILE2, 0xcffff00);	/* 0xf0000000-0xffffffff */
 	sgx_write(sgx, SGX_BCAST + SGX_BIF_CTRL_INVAL, 8);
-	sgx_write(sgx, SGX_MASTER_BIF_MMU_CTRL, 2);
-	for (n = 0; n < sgx->ncores; n++)
-		sgx_write(sgx, SGX_CORE(n) + SGX_BIF_MMU_CTRL, 2);
+	/* (the 554 kext does not write these: 0x80b84d46-0x80b84d52) */
+	if (sgx->var->bif_mmu_ctrl) {
+		sgx_write(sgx, SGX_MASTER_BIF_MMU_CTRL, 2);
+		for (n = 0; n < sgx->ncores; n++)
+			sgx_write(sgx, SGX_CORE(n) + SGX_BIF_MMU_CTRL, 2);
+	}
 	sgx_write(sgx, SGX_MASTER_BIF_CTRL, 0);
 	udelay(10);
 
@@ -765,16 +1017,18 @@ static void sgx_uk_regs(struct apple_sgx *sgx)
 	sgx_write(sgx, SGX_BCAST + 0xabc, 0x4c);
 	sgx_write(sgx, SGX_BCAST + 0xaa0, 0x7fffffff);
 	sgx_write(sgx, SGX_BCAST + 0x818, 0);
-	sgx_write(sgx, SGX_BCAST + 0x804, 0x5e0);
+	sgx_write(sgx, SGX_BCAST + 0x804, sgx->var->reg_804);
 	sgx_write(sgx, SGX_BCAST + 0x814, 0xffff);
-	sgx_write(sgx, SGX_BCAST + 0xa74, 0x0da08200);
+	sgx_write(sgx, SGX_BCAST + 0xa74, sgx->var->reg_a74);
+	if (sgx->var->reg_ab8)
+		sgx_write(sgx, SGX_BCAST + 0xab8, 0);
 	sgx_write(sgx, SGX_BCAST + 0xb30, 0x100);
 	sgx_write(sgx, SGX_MASTER_REG_4808, 4);
 	sgx_write(sgx, SGX_MASTER_REG_4144, 1000);
 	sgx_write(sgx, SGX_MASTER_REG_414C, 0);
 	for (n = 0; n < sgx->ncores; n++) {
 		sgx_write(sgx, SGX_CORE(n) + SGX_BOOT_ENTRY,
-			  (n ? UK_ENTRY_OTHERS : UK_ENTRY_CORE0) >> 3);
+			  (n ? sgx->var->entry_others : sgx->var->entry_core0) >> 3);
 		sgx_write(sgx, SGX_CORE(n) + SGX_BOOT_ENTRY + 0x14, 0);
 	}
 
@@ -795,7 +1049,8 @@ static void sgx_uk_regs(struct apple_sgx *sgx)
 	sgx_write(sgx, SGX_CORE(0) + SGX_EVENT_PDS_EXEC, b[B_PDS_6D8].va & ~0xfu);
 	sgx_write(sgx, SGX_CORE(0) + SGX_EVENT_PDS_DATA, 1);
 	sgx_write(sgx, SGX_CORE(0) + SGX_EVENT_PDS_INFO, 0x12001);
-	sgx_write(sgx, SGX_BCAST + SGX_USE_CODE_BASE(1), b[B_TAB_78C].va >> 6);
+	if (sgx->var->uk_tables)	/* (no such write in the 554 kext) */
+		sgx_write(sgx, SGX_BCAST + SGX_USE_CODE_BASE(1), b[B_TAB_78C].va >> 6);
 	sgx_write(sgx, SGX_BCAST + SGX_EVENT_KICKER, b[B_KICKER].va);
 	sgx_write(sgx, SGX_BCAST + 0x630, 2);
 	sgx_write(sgx, SGX_CORE(0) + 0xa58, 0x2200c000);
@@ -808,23 +1063,24 @@ static int sgx_boot_ukernel(struct apple_sgx *sgx)
 	const struct sgx_fw_header *h;
 	u32 *host, val;
 	unsigned int n;
+	const struct sgx_variant *var = sgx->var;
 	int ret;
 
-	ret = request_firmware(&fw, SGX_FW_NAME, sgx->dev);
+	ret = request_firmware(&fw, var->fw_name, sgx->dev);
 	if (ret) {
-		dev_err(sgx->dev, "no %s (./cascadia a5 firmware): %d\n",
-			SGX_FW_NAME, ret);
+		dev_err(sgx->dev, "no %s (from the user's own 12H321 kernelcache): %d\n",
+			var->fw_name, ret);
 		return ret;
 	}
 	h = (const void *)fw->data;
-	if (fw->size < sizeof(*h) || memcmp(h->magic, "SGX543FW", 8) ||
+	if (fw->size < sizeof(*h) || memcmp(h->magic, var->fw_magic, 8) ||
 	    le32_to_cpu(h->version) != 1 ||
-	    le32_to_cpu(h->data_size) != SGX_FW_DATA_SIZE ||
-	    le32_to_cpu(h->const_size) != SGX_FW_CONST_SIZE ||
-	    le32_to_cpu(h->data_off) + SGX_FW_DATA_SIZE > fw->size ||
-	    le32_to_cpu(h->const_off) + SGX_FW_CONST_SIZE > fw->size ||
+	    le32_to_cpu(h->data_size) != var->fw_data_size ||
+	    le32_to_cpu(h->const_size) != var->fw_const_size ||
+	    le32_to_cpu(h->data_off) + var->fw_data_size > fw->size ||
+	    le32_to_cpu(h->const_off) + var->fw_const_size > fw->size ||
 	    strncmp(h->build, "12H321", sizeof(h->build))) {
-		dev_err(sgx->dev, "%s is not the 12H321 microkernel\n", SGX_FW_NAME);
+		dev_err(sgx->dev, "%s is not the 12H321 microkernel\n", var->fw_name);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -1016,7 +1272,7 @@ static int sgx_send_cmd(struct apple_sgx *sgx, enum sgx_cmd_type type,
 
 	cmd = (struct sgx_ccb_cmd *)sgx->buf[B_750].cpu + wo;
 	memset(cmd, 0, sizeof(*cmd));
-	cmd->service = (UK_START + uk_handlers[type].off) >> 3;
+	cmd->service = (UK_START + sgx->var->handlers[type]) >> 3;
 	cmd->cache_control = cache_control;
 	cmd->data[0] = data0;
 	cmd->data[1] = data1;
@@ -1100,6 +1356,23 @@ static int sgx_power_cmd(struct apple_sgx *sgx, u32 powercmd)
  * FLAGS = 0x20 (DUMMYTRANSFER in the DDK: "uKernel only updates syncobjects
  * / status values") that is all the microkernel does. */
 #define SGX_TQ_CMD_SIZE			0x140
+
+/* where {payload word 2, 0x1800000} go in a transfer command; -1: the
+ * SoC's (543 0x104, 554 0x114) -- for experiments only */
+static unsigned int pbe_r0;
+module_param(pbe_r0, uint, 0644);
+MODULE_PARM_DESC(pbe_r0, "2D emit PBE state word 0 (0: SoC default; 554 0x00108000, 543 0x00110000)");
+
+static int tq_tail = -1;
+module_param(tq_tail, int, 0644);
+MODULE_PARM_DESC(tq_tail, "transfer command offset of {0, 0x1800000} (-1: SoC default; 554 0x114)");
+
+static u32 sgx_tq_tail(struct apple_sgx *sgx)
+{
+	int t = READ_ONCE(tq_tail);
+
+	return t >= 0 && t <= SGX_TQ_CMD_SIZE - 8 && !(t & 3) ? t : sgx->var->tq_tail;
+}
 #define SGX_TQ_CCB_SIZE			0x10000
 
 /* A TA command: 0x120 bytes for this SGX (rgen.py's CMD_SIZE); the render
@@ -1111,7 +1384,7 @@ static int sgx_tq_cmd(struct apple_sgx *sgx, u32 flags, u32 val)
 {
 	u32 *ctl = sgx->buf[B_TQ_CTL].cpu, *scratch = sgx->buf[B_SCRATCH].cpu;
 	u32 sva = sgx->buf[B_SCRATCH].va, *ctx = sgx->buf[B_TQ_CTX].cpu;
-	u32 wo, *cmd, got;
+	u32 wo, *cmd, got, s = sgx->var->tq_shift;
 	int ret;
 
 	if (sgx->boot_result != 1)
@@ -1122,11 +1395,12 @@ static int sgx_tq_cmd(struct apple_sgx *sgx, u32 flags, u32 val)
 
 	cmd = sgx->buf[B_TQ_CCB].cpu + wo / 4;
 	memset(cmd, 0, SGX_TQ_CMD_SIZE);
-	cmd[0xa0 / 4] = SGX_TQ_CMD_SIZE;
-	cmd[0xa4 / 4] = flags;
-	cmd[0xac / 4] = sva;
-	cmd[0xb0 / 4] = val;
-	cmd[0x108 / 4] = 0x01800000;
+	/* (554: each of these 0xc further on, the dependencies too) */
+	cmd[(0xa0 + s) / 4] = SGX_TQ_CMD_SIZE;
+	cmd[(0xa4 + s) / 4] = flags;
+	cmd[(0xac + s) / 4] = sva;
+	cmd[(0xb0 + s) / 4] = val;
+	cmd[sgx_tq_tail(sgx) / 4 + 1] = 0x01800000;
 	WRITE_ONCE(scratch[0], 0);
 	wmb();
 	WRITE_ONCE(ctl[0], wo + SGX_TQ_CMD_SIZE);
@@ -1398,8 +1672,8 @@ int apple_sgx_render_queue(struct apple_sgx *sgx, const u32 *src, u32 len, u32 p
 	cmd[0x64 / 4] |= 1;
 	cmd[0x68 / 4] = done_va;
 	cmd[0x6c / 4] = seq;
-	details[0x20 / 4] = cva;
-	details[0xa4 / 4] = cva;
+	details[sgx->det_ctx0 / 4] = cva;
+	details[sgx->det_ctx1 / 4] = cva;
 	ctx[6] = pb;
 	wmb();
 	WRITE_ONCE(ctl[0], (wo + size) & (SGX_TQ_CCB_SIZE - 1));
@@ -1418,7 +1692,8 @@ int apple_sgx_render_queue(struct apple_sgx *sgx, const u32 *src, u32 len, u32 p
  * it (the render details' +0x24, set when the TA starts, is 0). */
 bool apple_sgx_render_waiting(struct apple_sgx *sgx, u32 at, const u32 *details)
 {
-	return READ_ONCE(sgx->buf[B_R_CTL].cpu[1]) == at && !READ_ONCE(details[0x24 / 4]);
+	return READ_ONCE(sgx->buf[B_R_CTL].cpu[1]) == at &&
+	       !READ_ONCE(details[sgx->det_busy / 4]);
 }
 
 /* TA again for the render queue.  Now and then the microkernel takes the
@@ -1698,7 +1973,7 @@ static int sgx_blt_init(struct apple_sgx *sgx)
  * showed.) */
 static int __sgx_blt_submit(struct apple_sgx *sgx, const struct sgx_surf *src, u32 fill,
 			    const struct sgx_surf *dst, unsigned int rot,
-			    const struct apple_sgx_over *over, u32 *seqp)
+			    const struct apple_sgx_over *over, u32 cc, u32 *seqp)
 {
 	u32 *blk = sgx->buf[B_BLT_BLOCK].cpu, *par = sgx->buf[B_BLT_PARAM].cpu;
 	u32 bva = sgx->buf[B_BLT_BLOCK].va, pva = sgx->buf[B_BLT_PARAM].va;
@@ -1717,7 +1992,7 @@ static int __sgx_blt_submit(struct apple_sgx *sgx, const struct sgx_surf *src, u
 	emit[1] = 0x488b0281a00c0000ull;
 	emit[2] = 0xe9a30084a0000000ull;
 	emit[3] = 0xf920000000000000ull;
-	emit[4] = usse_limm(0, 0, 0x00110000, false);
+	emit[4] = usse_limm(0, 0, pbe_r0 ? pbe_r0 : sgx->var->pbe_r0, false);
 	emit[5] = usse_limm(0, 1, dst->va, false);
 	emit[6] = usse_limm(0, 2, dst->stride / 2 - 1, false);
 	emit[7] = usse_limm(0, 3, 0, false);
@@ -1811,21 +2086,42 @@ static int __sgx_blt_submit(struct apple_sgx *sgx, const struct sgx_surf *src, u
 	c[0x2c / 4] = 0x4000;
 	c[0x34 / 4] = ((dst->w - 1) / 32) << 16 | (dst->h - 1) / 32;	/* region box */
 	c[0x38 / 4] = 0x80;
-	c[0xa0 / 4] = size;
-	c[0xac / 4] = sgx->buf[B_SCRATCH].va;		/* completion */
-	c[0xb0 / 4] = seq;
-	c[0x108 / 4] = 0x01800000;
+	/* the kernel's part, 0xc further on on the 554 (0x80b8e3a0-0x80b8e3bc).
+	 * The register words above are the GL payload's, copied to the same
+	 * place by both kexts; whether the SGX554's 2D pass wants the same
+	 * values is not known yet. */
+	c[(0xa0 + sgx->var->tq_shift) / 4] = size;
+	c[(0xac + sgx->var->tq_shift) / 4] = sgx->buf[B_SCRATCH].va;	/* completion */
+	c[(0xb0 + sgx->var->tq_shift) / 4] = seq;
+	c[sgx_tq_tail(sgx) / 4] = 0;			/* no second register chunk */
+	c[sgx_tq_tail(sgx) / 4 + 1] = 0x01800000;
+	if (!sgx->blt_dumped) {
+		sgx->blt_dumped = true;
+		dev_info(sgx->dev, "2D job: first command at tq CCB +0x%x (size 0x%x, tail +0x%x):\n",
+			 wo, size, sgx_tq_tail(sgx));
+		print_hex_dump(KERN_INFO, "apple-sgx tq: ", DUMP_PREFIX_OFFSET, 16, 4, c,
+			       SGX_TQ_CMD_SIZE, false);
+		print_hex_dump(KERN_INFO, "apple-sgx param: ", DUMP_PREFIX_OFFSET, 16, 4,
+			       r, 0x20, false);
+	}
 	WRITE_ONCE(scratch[0], 0);
 	wmb();
 	WRITE_ONCE(ctl[0], (wo + size) & (SGX_TQ_CCB_SIZE - 1));
 	WRITE_ONCE(ctx[0], 1);
 	wmb();
+	/* page tables changed since the last kick (a source mapped for this
+	 * job): the MMU's caches go first, as the render path does it */
+	cc |= over ? overlay_cc : 0;
+	if (atomic_xchg(&sgx->mmu_dirty, 0))
+		cc |= mmu_inval_cc;
 	sgx->quiet = true;
-	ret = sgx_send_cmd(sgx, SGX_CMD_TRANSFER, over ? overlay_cc : 0, 0,
-			   sgx->buf[B_TQ_CTX].va);
+	ret = sgx_send_cmd(sgx, SGX_CMD_TRANSFER, cc, 0, sgx->buf[B_TQ_CTX].va);
 	sgx->quiet = false;
-	if (ret)
+	if (ret) {
+		if (cc & mmu_inval_cc)
+			atomic_set(&sgx->mmu_dirty, 1);
 		return ret;
+	}
 	sgx->blt_pending = seq;
 	sgx->blt_since = jiffies;
 	*seqp = seq;
@@ -1844,6 +2140,35 @@ MODULE_PARM_DESC(blt_timeout_ms, "a 2D job (a copy onto the screen) not done aft
  * the engine is back then; one past its time takes the engine out of
  * service until it is done after all, or the microkernel is started again.
  * Under blt_lock. */
+/* Everything that says where a stuck job is (atomic context is fine). */
+static void sgx_diag(struct apple_sgx *sgx, const char *why)
+{
+	u32 *h = sgx->buf[B_HOST].cpu, *ctx = sgx->buf[B_TQ_CTX].cpu;
+	unsigned int n;
+
+	dev_info(sgx->dev, "diag (%s): host %08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x\n",
+		 why, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11],
+		 h[12], h[13], h[14], h[15]);
+	dev_info(sgx->dev, "diag: kernel CCB w %u r %u, tq w 0x%x r 0x%x, tq ctx %08x %08x %08x %08x %08x %08x, scratch %08x %08x\n",
+		 READ_ONCE(sgx->buf[B_758].cpu[0]), READ_ONCE(sgx->buf[B_758].cpu[1]),
+		 READ_ONCE(sgx->buf[B_TQ_CTL].cpu[0]), READ_ONCE(sgx->buf[B_TQ_CTL].cpu[1]),
+		 ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5],
+		 READ_ONCE(sgx->buf[B_SCRATCH].cpu[0]), READ_ONCE(sgx->buf[B_SCRATCH].cpu[1]));
+	dev_info(sgx->dev, "diag: master EVENT_STATUS %08x STATUS2 %08x BIF_INT_STAT %08x BIF_FAULT %08x MEM_REQ %08x CLKGATESTATUS %08x/%08x\n",
+		 sgx_read(sgx, SGX_MASTER_EVENT_STATUS), sgx_read(sgx, SGX_MASTER_EVENT_STATUS2),
+		 sgx_read(sgx, SGX_MASTER_BIF_INT_STAT), sgx_read(sgx, SGX_MASTER_BIF_FAULT),
+		 sgx_read(sgx, SGX_MASTER_BIF_MEM_REQ_STAT),
+		 sgx_read(sgx, SGX_MASTER_CLKGATESTATUS), sgx_read(sgx, SGX_MASTER_CLKGATESTATUS2));
+	for (n = 0; n < sgx->ncores; n++)
+		dev_info(sgx->dev, "diag: core%u EVENT_STATUS %08x STATUS2 %08x BIF_INT_STAT %08x BIF_FAULT %08x MEM_REQ %08x CLKGATESTATUS %08x\n",
+			 n, sgx_read(sgx, SGX_CORE(n) + SGX_EVENT_STATUS),
+			 sgx_read(sgx, SGX_CORE(n) + SGX_EVENT_STATUS2),
+			 sgx_read(sgx, SGX_CORE(n) + SGX_BIF_INT_STAT),
+			 sgx_read(sgx, SGX_CORE(n) + SGX_BIF_FAULT),
+			 sgx_read(sgx, SGX_CORE(n) + SGX_BIF_MEM_REQ_STAT),
+			 sgx_read(sgx, SGX_CORE(n) + SGX_CLKGATESTATUS));
+}
+
 static void sgx_blt_reap(struct apple_sgx *sgx)
 {
 	u32 *scratch = sgx->buf[B_SCRATCH].cpu;
@@ -1866,6 +2191,7 @@ static void sgx_blt_reap(struct apple_sgx *sgx)
 			sgx_read(sgx, SGX_CORE(0) + SGX_BIF_FAULT),
 			sgx_read(sgx, SGX_MASTER_BIF_FAULT),
 			READ_ONCE(sgx->buf[B_HOST].cpu[HOST_UK_LOCKUPS]));
+		sgx_diag(sgx, "2D job timeout");
 	}
 }
 
@@ -1901,7 +2227,7 @@ enum sgx_blt_wait { BLT_ATOMIC, BLT_SYNC, BLT_ASYNC };
 
 static int sgx_blt_run(struct apple_sgx *sgx, const struct sgx_surf *src, u32 fill,
 		       const struct sgx_surf *dst, unsigned int rot,
-		       const struct apple_sgx_over *over, enum sgx_blt_wait wait)
+		       const struct apple_sgx_over *over, enum sgx_blt_wait wait, u32 cc)
 {
 	u32 *scratch = sgx->buf[B_SCRATCH].cpu;
 	unsigned long flags;
@@ -1919,7 +2245,7 @@ static int sgx_blt_run(struct apple_sgx *sgx, const struct sgx_surf *src, u32 fi
 		sgx_blt_reap(sgx);
 		raced = !sgx->blt_broken && sgx->blt_pending;
 		ret = sgx->blt_broken ? -EIO : raced ? -EBUSY :
-		      __sgx_blt_submit(sgx, src, fill, dst, rot, over, &seq);
+		      __sgx_blt_submit(sgx, src, fill, dst, rot, over, cc, &seq);
 		spin_unlock_irqrestore(&sgx->blt_lock, flags);
 		/* (another's job got in between: wait for it too) */
 	} while (raced && wait != BLT_ATOMIC);
@@ -1965,7 +2291,7 @@ static int sgx_fb_fill(struct apple_sgx *sgx, u32 x, u32 y, u32 w, u32 h, u32 ar
 	sgx_fb_surf(sgx, &d, x, y, w, h);
 	/* the pixel program's output is ABGR */
 	return sgx_blt_run(sgx, NULL, (argb & 0xff00ff00) | (argb & 0xff) << 16 |
-			   (argb >> 16 & 0xff), &d, 0, NULL, wait);
+			   (argb >> 16 & 0xff), &d, 0, NULL, wait, 0);
 }
 
 /* "copy SX SY DX DY W H" within the framebuffer */
@@ -1978,7 +2304,7 @@ static int sgx_fb_copy(struct apple_sgx *sgx, u32 sx, u32 sy, u32 dx, u32 dy, u3
 		return -EINVAL;
 	sgx_fb_surf(sgx, &s, sx, sy, w, h);
 	sgx_fb_surf(sgx, &d, dx, dy, w, h);
-	return sgx_blt_run(sgx, &s, 0, &d, 0, NULL, wait);
+	return sgx_blt_run(sgx, &s, 0, &d, 0, NULL, wait, 0);
 }
 
 /* The render node's screen (apple_sgx_kms.c): a w x h rectangle of a
@@ -1998,7 +2324,7 @@ int apple_sgx_fb_show(struct apple_sgx *sgx, u32 va, u32 stride, u32 w, u32 h, u
 	if (over && (!over->dw || !over->dh || over->x + over->dw > w || over->y + over->dh > h))
 		return -EINVAL;
 	sgx_fb_surf(sgx, &d, x, y, w, h);
-	return sgx_blt_run(sgx, &s, 0, &d, rot & 3, over, BLT_ASYNC);
+	return sgx_blt_run(sgx, &s, 0, &d, rot & 3, over, BLT_ASYNC, 0);
 }
 
 /* fbcon moves rectangles over themselves.  Up the screen is one job (see
@@ -2043,10 +2369,10 @@ static int sgx_fb_copy_safe(struct apple_sgx *sgx, u32 sx, u32 sy, u32 dx, u32 d
  * the CPU and this hook is not set. */
 extern struct fb_info *registered_fb[FB_MAX];	/* fbmem.c; both built in */
 static struct apple_sgx *sgx_fbcon;
-static struct fb_ops sgx_fbcon_ops;
+static struct fb_ops sgx_fbcon_ops __maybe_unused;
 static const struct fb_ops *sgx_fbcon_cpu;
 
-static void sgx_fbcon_fillrect(struct fb_info *info, const struct fb_fillrect *r)
+static void __maybe_unused sgx_fbcon_fillrect(struct fb_info *info, const struct fb_fillrect *r)
 {
 	u32 c = r->color;
 
@@ -2057,7 +2383,7 @@ static void sgx_fbcon_fillrect(struct fb_info *info, const struct fb_fillrect *r
 		sgx_fbcon_cpu->fb_fillrect(info, r);
 }
 
-static void sgx_fbcon_copyarea(struct fb_info *info, const struct fb_copyarea *a)
+static void __maybe_unused sgx_fbcon_copyarea(struct fb_info *info, const struct fb_copyarea *a)
 {
 	/* glyphs the CPU drew must be in memory before the GPU reads them */
 	wmb();
@@ -2067,6 +2393,7 @@ static void sgx_fbcon_copyarea(struct fb_info *info, const struct fb_copyarea *a
 
 static void sgx_fbcon_hook(struct apple_sgx *sgx)
 {
+#if IS_BUILTIN(CONFIG_DRM_APPLE_SGX)
 	struct fb_info *info = registered_fb[0];
 
 	if (sgx->fb_hooked || !sgx->fb_w || !info)
@@ -2090,6 +2417,10 @@ static void sgx_fbcon_hook(struct apple_sgx *sgx)
 	console_unlock();
 	sgx->fb_hooked = true;
 	dev_info(sgx->dev, "fbcon: fills and copies on the GPU\n");
+#else
+	/* registered_fb is not exported: only the built-in driver can */
+	dev_info(sgx->dev, "fbcon: on the GPU only when the driver is built in\n");
+#endif
 }
 
 /* "bench N": N fills of 64x64 in the top-left corner, timed */
@@ -2195,7 +2526,7 @@ static int sgx_regs_show(struct seq_file *s, void *unused)
 			   sgx->r_seq);
 		for (i = 0; i < B_NUM; i++)
 			seq_printf(s, "buffer %-10s va 0x%08x pa %pad size 0x%zx\n",
-				   sgx_buf_descs[i].name, sgx->buf[i].va,
+				   sgx->var->bufs[i].name, sgx->buf[i].va,
 				   &sgx->buf[i].dma, sgx->buf[i].size);
 		for (i = 0; i < sgx->nextra; i++)
 			seq_printf(s, "mapped            va 0x%08x pa %pad size 0x%zx\n",
@@ -2357,6 +2688,686 @@ static const struct file_operations sgx_cmd_fops = {
 	.llseek = noop_llseek,
 };
 
+/* ---- staged bring-up (iPad 4) ----------------------------------------------- */
+
+/*
+ * What probe does, so that the GPU can be brought up a step at a time with
+ * insmod/rmmod and no reboot (re/gpu/STAGES.md):
+ *
+ *   0  nothing: the driver binds and touches no register (the default on
+ *      the A6X, so that an automatic load is harmless)
+ *   1  A: power states on, MASTER_CORE_ID/REVISION, clock gating, soft reset,
+ *      the 4-core init (sgx_init), every core's ID read back; debugfs regs
+ *   2  B: the microkernel loaded and started, its heartbeat (the timer's
+ *      wraps over a second: the GPU's clock) and a no-op transfer through
+ *      the kernel CCB and the transfer queue
+ *   3  C: the 2D engine: fills and copies into GPU-mapped test memory (never
+ *      the screen), checked by the CPU, timed
+ *   4  D: simpledrm's turned and zoomed copy on the 2D engine
+ *
+ * -1 picks the SoC's default: 0 on the A6X; on the A5 everything at once,
+ * render node included, as the driver always did.  rmmod stops the
+ * microkernel, holds the GPU in reset and powers it off.
+ */
+static int stage = -1;
+module_param(stage, int, 0444);
+MODULE_PARM_DESC(stage, "bring-up stage: 0 idle, 1 power+init, 2 +microkernel, 3 +2D test, 4 +simpledrm copies (-1: SoC default)");
+
+/* The render node and its KMS screen: on the A5 always; on the A6X off, since
+ * simpledrm drives the screen there. */
+static int render_node = -1;
+module_param(render_node, int, 0444);
+MODULE_PARM_DESC(render_node, "register the render node (-1: SoC default; A6X: off)");
+
+/* stage D: what each copy asks the microkernel to invalidate (SGX_CC_*).
+ * The source is rewritten by the CPU between copies, at the same addresses,
+ * so the texture/data caches go by default. */
+static unsigned int accel_cc = SGX_CC_INVAL_DATA;
+module_param(accel_cc, uint, 0644);
+MODULE_PARM_DESC(accel_cc, "cache control with each simpledrm copy (default 8: data caches)");
+
+/* stage D: the 2D engine's rot value for simpledrm's 90 degrees; -1: what
+ * stage C measured (3 unless the test found the other sense). */
+static int accel_rot90 = -1;
+module_param(accel_rot90, int, 0444);
+MODULE_PARM_DESC(accel_rot90, "2D engine quarter turns for simpledrm rotation 90 (-1: as stage C measured)");
+
+#define SGX_STAGE_MAX		4
+
+/* stage C: which cases run (bit n = case n of the 9, in the order logged;
+ * 0x1 = the fill alone).  A skipped case counts as passed. */
+static unsigned int selftest_mask = 0x1ff;
+module_param(selftest_mask, uint, 0444);
+MODULE_PARM_DESC(selftest_mask, "stage C cases to run, bit per case (default 0x1ff = all 9)");
+
+/* stage B: the microkernel's timer, over a second.  It ticks once each
+ * HOST_UK_TIMER_CLOCK cycles of the core clock, so ticks a second times that
+ * is the core clock (the A5's 2500 x 102600 = 256.5 MHz). */
+static void sgx_heartbeat(struct apple_sgx *sgx)
+{
+	u32 *host = sgx->buf[B_HOST].cpu, w0, w1, rate, i;
+	ktime_t t0;
+	s64 us;
+
+	w0 = READ_ONCE(host[HOST_TIME_WRAPS]);
+	t0 = ktime_get();
+	msleep(1000);
+	w1 = READ_ONCE(host[HOST_TIME_WRAPS]);
+	us = ktime_us_delta(ktime_get(), t0);
+	rate = us > 0 ? div64_u64((u64)(w1 - w0) * USEC_PER_SEC, (u64)us) : 0;
+	if (w1 == w0)
+		dev_err(sgx->dev, "stage B: NO heartbeat: time wraps stayed 0x%08x over %lld us\n",
+			w0, us);
+	else
+		dev_info(sgx->dev, "stage B: heartbeat %u ticks in %lld us = %u/s at HOST_UK_TIMER_CLOCK %u kHz: GPU core clock ~%llu kHz (clock_khz=%llu gives a 1 ms tick)\n",
+			 w1 - w0, us, rate, sgx->clock_khz,
+			 div_u64((u64)rate * sgx->clock_khz, 1000),
+			 div_u64((u64)rate * sgx->clock_khz, 1000));
+	for (i = 0; i < 16; i += 4)
+		dev_info(sgx->dev, "stage B: host +0x%02x: %08x %08x %08x %08x\n", i * 4,
+			 READ_ONCE(host[i]), READ_ONCE(host[i + 1]), READ_ONCE(host[i + 2]),
+			 READ_ONCE(host[i + 3]));
+}
+
+/* ---- stage C: the 2D engine against the CPU ---------------------------------- */
+
+#define SGX_TEST_SRC_VA		0xb0000000u
+#define SGX_TEST_SRC_W		768
+#define SGX_TEST_SRC_H		1024
+#define SGX_TEST_DST_VA		0xb1000000u
+#define SGX_TEST_DST_W		2048
+#define SGX_TEST_DST_H		1536
+#define SGX_TEST_CLEAR		0x11111111u
+#define SGX_TEST_MARGIN		4
+
+/* every source pixel different, alpha 0xa5 (which shows whether the engine
+ * keeps alpha) */
+static u32 sgx_test_pat(u32 x, u32 y)
+{
+	return 0xa5000000 | (y & 0x3ff) << 12 | (x & 0xfff);
+}
+
+/* before the microkernel starts, so the first job needs no MMU invalidation */
+static int sgx_test_map(struct apple_sgx *sgx)
+{
+	int ret;
+
+	ret = sgx_map_extra(sgx, SGX_TEST_SRC_VA, SGX_TEST_SRC_W * SGX_TEST_SRC_H * 4);
+	if (ret && ret != -EEXIST)
+		return ret;
+	ret = sgx_map_extra(sgx, SGX_TEST_DST_VA, SGX_TEST_DST_W * SGX_TEST_DST_H * 4);
+	return ret == -EEXIST ? 0 : ret;
+}
+
+struct sgx_test {
+	const char *name;
+	bool fill;
+	u32 argb;			/* fill */
+	u32 sx, sy, sw, sh;		/* source rectangle */
+	u32 dx, dy;			/* the box's corner */
+	unsigned int rot, zoom;
+	bool full;			/* clear and check all of dst */
+};
+
+/* Where box pixel (bx, by) comes from, for quarter turns r (see blt_quad:
+ * r = 1 puts the source's top-left at the box's bottom-left), the box
+ * bw x bh in source pixels. */
+static void sgx_test_from(unsigned int r, u32 bx, u32 by, u32 bw, u32 bh, u32 *x, u32 *y)
+{
+	switch (r & 3) {
+	case 0: *x = bx;		*y = by;		break;
+	case 1: *x = bh - 1 - by;	*y = bx;		break;
+	case 2: *x = bw - 1 - bx;	*y = bh - 1 - by;	break;
+	default: *x = by;		*y = bw - 1 - bx;	break;
+	}
+}
+
+/* One case: clear, run, check.  Returns 0 when every pixel is right; *alt
+ * counts box pixels matching the other odd turn (a turn the other way). */
+static int sgx_test_one(struct apple_sgx *sgx, const struct sgx_test *t, u32 *src, u32 *dst,
+			u32 *alt_out)
+{
+	u32 z = t->zoom ? t->zoom : 1;
+	u32 bw = (t->rot & 1) ? t->sh : t->sw, bh = (t->rot & 1) ? t->sw : t->sh;
+	u32 dw = bw * z, dh = bh * z, x, y, x0, y0, x1, y1, bad = 0, bad_out = 0, alt = 0;
+	u32 rgb_only = 0, first_got = 0, first_want = 0, first_x = 0, first_y = 0;
+	struct sgx_surf s, d;
+	ktime_t t0;
+	s64 us;
+	int ret;
+
+	x0 = t->full ? 0 : max_t(int, (int)t->dx - SGX_TEST_MARGIN, 0);
+	y0 = t->full ? 0 : max_t(int, (int)t->dy - SGX_TEST_MARGIN, 0);
+	x1 = t->full ? SGX_TEST_DST_W : min_t(u32, t->dx + dw + SGX_TEST_MARGIN, SGX_TEST_DST_W);
+	y1 = t->full ? SGX_TEST_DST_H : min_t(u32, t->dy + dh + SGX_TEST_MARGIN, SGX_TEST_DST_H);
+	for (y = y0; y < y1; y++)
+		for (x = x0; x < x1; x++)
+			dst[y * SGX_TEST_DST_W + x] = SGX_TEST_CLEAR;
+	wmb();
+
+	s = (struct sgx_surf){ .va = SGX_TEST_SRC_VA + (t->sy * SGX_TEST_SRC_W + t->sx) * 4,
+			       .w = t->sw, .h = t->sh, .stride = SGX_TEST_SRC_W };
+	d = (struct sgx_surf){ .va = SGX_TEST_DST_VA + (t->dy * SGX_TEST_DST_W + t->dx) * 4,
+			       .w = dw, .h = dh, .stride = SGX_TEST_DST_W };
+	t0 = ktime_get();
+	/* (the fill colour goes in as fbcon's does: ARGB to the program's ABGR) */
+	ret = sgx_blt_run(sgx, t->fill ? NULL : &s,
+			  (t->argb & 0xff00ff00) | (t->argb & 0xff) << 16 | (t->argb >> 16 & 0xff),
+			  &d, (t->rot & 1) && sgx->blt_rot90 != 3 ? t->rot ^ 2 : t->rot & 3,
+			  NULL, BLT_SYNC, SGX_CC_INVAL_DATA);
+	us = ktime_us_delta(ktime_get(), t0);
+	if (ret) {
+		dev_err(sgx->dev, "stage C: %-22s FAIL: the job did not finish: %d\n", t->name, ret);
+		return ret;
+	}
+	rmb();
+
+	for (y = y0; y < y1; y++)
+		for (x = x0; x < x1; x++) {
+			u32 got = dst[y * SGX_TEST_DST_W + x], want, sx2, sy2;
+			bool in = x >= t->dx && x < t->dx + dw && y >= t->dy && y < t->dy + dh;
+
+			if (!in) {
+				want = SGX_TEST_CLEAR;
+			} else if (t->fill) {
+				want = t->argb;
+			} else {
+				sgx_test_from(t->rot, (x - t->dx) / z, (y - t->dy) / z, bw, bh,
+					      &sx2, &sy2);
+				want = src[(t->sy + sy2) * SGX_TEST_SRC_W + t->sx + sx2];
+				if (t->rot & 1) {
+					sgx_test_from(t->rot ^ 2, (x - t->dx) / z, (y - t->dy) / z,
+						      bw, bh, &sx2, &sy2);
+					if (got == src[(t->sy + sy2) * SGX_TEST_SRC_W + t->sx + sx2])
+						alt++;
+				}
+			}
+			if (got == want)
+				continue;
+			if (in && (got & 0xffffff) == (want & 0xffffff)) {
+				rgb_only++;
+				continue;
+			}
+			if (!bad && !bad_out) {
+				first_got = got;
+				first_want = want;
+				first_x = x;
+				first_y = y;
+			}
+			if (in)
+				bad++;
+			else
+				bad_out++;
+		}
+	if (alt_out)
+		*alt_out = alt;
+	if (!bad && !bad_out)
+		dev_info(sgx->dev, "stage C: %-22s PASS %ux%u in %lld us%s\n", t->name, dw, dh, us,
+			 rgb_only ? " (alpha not kept: colour exact)" : "");
+	else
+		dev_err(sgx->dev, "stage C: %-22s FAIL %ux%u in %lld us: %u of %u box pixels wrong, %u written outside, alpha-only %u, %u match the other turn; first (%u,%u) 0x%08x, want 0x%08x\n",
+			t->name, dw, dh, us, bad, dw * dh, bad_out, rgb_only, alt, first_x,
+			first_y, first_got, first_want);
+	return bad || bad_out ? -EIO : 0;
+}
+
+/* After a failed case: where did anything change?  All of dst (cleared to
+ * SGX_TEST_CLEAR before each case is run with this) and all of src against
+ * its pattern; then dst is cleared again for the next case. */
+static void sgx_test_scan(struct apple_sgx *sgx, const struct sgx_test *t, u32 *src, u32 *dst)
+{
+	u32 x, y, nd = 0, ns = 0, shown = 0;
+
+	rmb();
+	for (y = 0; y < SGX_TEST_DST_H; y++)
+		for (x = 0; x < SGX_TEST_DST_W; x++) {
+			u32 v = dst[y * SGX_TEST_DST_W + x];
+
+			if (v == SGX_TEST_CLEAR)
+				continue;
+			if (nd++ < 4)
+				dev_info(sgx->dev, "stage C scan (%s): dst (%u,%u) GPU 0x%08x = 0x%08x\n",
+					 t->name, x, y, SGX_TEST_DST_VA + (y * SGX_TEST_DST_W + x) * 4, v);
+		}
+	for (y = 0; y < SGX_TEST_SRC_H; y++)
+		for (x = 0; x < SGX_TEST_SRC_W; x++) {
+			u32 v = src[y * SGX_TEST_SRC_W + x];
+
+			if (v == sgx_test_pat(x, y))
+				continue;
+			if (ns++ < 4 && shown++ < 4)
+				dev_info(sgx->dev, "stage C scan (%s): src (%u,%u) = 0x%08x, was 0x%08x\n",
+					 t->name, x, y, v, sgx_test_pat(x, y));
+			src[y * SGX_TEST_SRC_W + x] = sgx_test_pat(x, y);
+		}
+	dev_info(sgx->dev, "stage C scan (%s): %u dst pixels not 0x%08x (whole 2048x1536), %u src pixels changed\n",
+		 t->name, nd, SGX_TEST_CLEAR, ns);
+	for (y = 0; y < SGX_TEST_DST_H * SGX_TEST_DST_W; y++)
+		dst[y] = SGX_TEST_CLEAR;
+	wmb();
+}
+
+static int sgx_selftest(struct apple_sgx *sgx)
+{
+	static const struct sgx_test tests[] = {
+		{ "fill 64x32",		true, 0xff336699, 0, 0, 64, 32, 16, 16, 0, 1 },
+		{ "copy 128x96",	false, 0, 0, 0, 128, 96, 8, 120, 0, 1 },
+		{ "copy odd 61x33",	false, 0, 3, 5, 61, 33, 301, 121, 0, 1 },
+		{ "turn rot1 64x32",	false, 0, 0, 0, 64, 32, 400, 8, 1, 1 },
+		{ "turn rot3 64x32",	false, 0, 0, 0, 64, 32, 480, 8, 3, 1 },
+		{ "zoom2 32x32",	false, 0, 0, 0, 32, 32, 560, 8, 0, 2 },
+		{ "zoom2 rot3 48x32",	false, 0, 5, 7, 48, 32, 640, 8, 3, 2 },
+	};
+	static const struct sgx_test big[] = {
+		{ "screen rot3 zoom2",	false, 0, 0, 0, SGX_TEST_SRC_W, SGX_TEST_SRC_H, 0, 0, 3, 2, true },
+		{ "screen rot1 zoom2",	false, 0, 0, 0, SGX_TEST_SRC_W, SGX_TEST_SRC_H, 0, 0, 1, 2, true },
+	};
+	size_t avail;
+	u32 *src, *dst, x, y, alt1 = 0, alt3 = 0, i, pass = 0, n = 0;
+	ktime_t t0;
+	s64 us;
+	int ret = 0;
+
+	src = (u32 *)sgx_va_cpu(sgx, SGX_TEST_SRC_VA, &avail);
+	if (!src || avail < SGX_TEST_SRC_W * SGX_TEST_SRC_H * 4)
+		return -ENOMEM;
+	dst = (u32 *)sgx_va_cpu(sgx, SGX_TEST_DST_VA, &avail);
+	if (!dst || avail < SGX_TEST_DST_W * SGX_TEST_DST_H * 4)
+		return -ENOMEM;
+	if (!sgx->blt_ready)
+		return -ENODEV;
+	for (y = 0; y < SGX_TEST_SRC_H; y++)
+		for (x = 0; x < SGX_TEST_SRC_W; x++)
+			src[y * SGX_TEST_SRC_W + x] = sgx_test_pat(x, y);
+	for (y = 0; y < SGX_TEST_DST_H * SGX_TEST_DST_W; y++)
+		dst[y] = SGX_TEST_CLEAR;
+	wmb();
+	dev_info(sgx->dev, "stage C: cases 0x%03x, transfer tail at +0x%x, tq_shift 0x%x, PBE word 0x%08x\n",
+		 selftest_mask, sgx_tq_tail(sgx), sgx->var->tq_shift,
+		 pbe_r0 ? pbe_r0 : sgx->var->pbe_r0);
+
+	for (i = 0; i < ARRAY_SIZE(tests); i++, n++) {
+		u32 alt = 0;
+
+		if (!(selftest_mask & BIT(i))) {
+			pass++;		/* skipped: counted as not failed */
+			continue;
+		}
+
+		ret = sgx_test_one(sgx, &tests[i], src, dst, &alt);
+		if (ret == -EIO)
+			sgx_test_scan(sgx, &tests[i], src, dst);
+		if (ret == -EIO || !ret)
+			pass += !ret;
+		else
+			goto out;	/* the engine is out of service */
+		if (tests[i].rot == 1 && tests[i].zoom == 1)
+			alt1 = alt;
+		if (tests[i].rot == 3 && tests[i].zoom == 1)
+			alt3 = alt;
+	}
+	/* blt_quad's sense, as measured: both small turns matched the other
+	 * way round -> swap them for simpledrm */
+	if (alt1 == 64 * 32 && alt3 == 64 * 32) {
+		sgx->blt_rot90 = 1;
+		dev_warn(sgx->dev, "stage C: the engine turns the other way: simpledrm's 90 is rot 1\n");
+	}
+	for (i = 0; i < ARRAY_SIZE(big); i++, n++) {
+		if (!(selftest_mask & BIT(ARRAY_SIZE(tests) + i))) {
+			pass++;
+			continue;
+		}
+		ret = sgx_test_one(sgx, &big[i], src, dst, NULL);
+		if (ret == -EIO)
+			sgx_test_scan(sgx, &big[i], src, dst);
+		if (ret && ret != -EIO)
+			goto out;
+		pass += !ret;
+	}
+
+	/* the speed of a full-screen copy as stage D does it, 20 times */
+	if (pass != n || (selftest_mask & 0x180) != 0x180)
+		goto out;
+	t0 = ktime_get();
+	for (i = 0; i < 20; i++) {
+		struct sgx_surf s = { .va = SGX_TEST_SRC_VA, .w = SGX_TEST_SRC_W,
+				      .h = SGX_TEST_SRC_H, .stride = SGX_TEST_SRC_W };
+		struct sgx_surf d = { .va = SGX_TEST_DST_VA, .w = SGX_TEST_DST_W,
+				      .h = SGX_TEST_DST_H, .stride = SGX_TEST_DST_W };
+
+		ret = sgx_blt_run(sgx, &s, 0, &d, sgx->blt_rot90, NULL, BLT_SYNC, accel_cc);
+		if (ret)
+			break;
+	}
+	us = ktime_us_delta(ktime_get(), t0);
+	if (!ret)
+		dev_info(sgx->dev, "stage C: full screen 768x1024 -> 2048x1536 turned, zoom 2: %lld us a copy (20 copies)\n",
+			 div_s64(us, 20));
+out:
+	sgx->test_ok = pass == ARRAY_SIZE(tests) + ARRAY_SIZE(big) && (selftest_mask & 0x1ff) == 0x1ff;
+	dev_info(sgx->dev, "stage C: %s: %u of %zu cases passed (engine %s); simpledrm 90 = rot %u\n",
+		 sgx->test_ok ? "PASS" : "FAIL", pass, ARRAY_SIZE(tests) + ARRAY_SIZE(big),
+		 ret && ret != -EIO ? "out of service" : "working", sgx->blt_rot90);
+	return sgx->test_ok ? 0 : -EIO;
+}
+
+/* ---- stage D: simpledrm's turned copy on the 2D engine ----------------------- */
+
+/* simpledrm's framebuffers (the compositor's dumb buffers, shmem pages),
+ * mapped into the GPU 16 MiB apiece, kept while the same pages come back
+ * (a compositor flips between two or three) */
+#define SGX_ACCEL_VA		0xb8000000u
+#define SGX_ACCEL_SLOTS		4
+#define SGX_ACCEL_SLOT_SIZE	SZ_16M
+#define SGX_ACCEL_MAX_PAGES	(SGX_ACCEL_SLOT_SIZE >> PAGE_SHIFT)
+
+struct sgx_accel_slot {
+	struct page **pages;
+	dma_addr_t *dma;
+	unsigned int n;
+	u64 used;
+};
+
+struct sgx_accel {
+	struct mutex lock;
+	struct sgx_accel_slot slot[SGX_ACCEL_SLOTS];
+	struct page **tmp;
+	u64 tick, copies, fails, remaps, pixels, ns, max_ns;
+	bool registered;
+};
+
+static void sgx_accel_slot_clear(struct apple_sgx *sgx, unsigned int i)
+{
+	struct sgx_accel_slot *sl = &sgx->accel->slot[i];
+	unsigned int k;
+
+	if (!sl->n)
+		return;
+	apple_sgx_mmu_unmap(sgx, SGX_ACCEL_VA + i * SGX_ACCEL_SLOT_SIZE, sl->n * PAGE_SIZE);
+	for (k = 0; k < sl->n; k++)
+		if (sl->dma[k])
+			dma_unmap_page(sgx->dev, sl->dma[k], PAGE_SIZE, DMA_TO_DEVICE);
+	memset(sl->dma, 0, SGX_ACCEL_MAX_PAGES * sizeof(*sl->dma));
+	sl->n = 0;
+}
+
+/* the slot holding these pages, mapping them into the least used if none */
+static int sgx_accel_slot(struct apple_sgx *sgx, unsigned int n)
+{
+	struct sgx_accel *a = sgx->accel;
+	unsigned int i, k, lru = 0;
+	int ret;
+
+	for (i = 0; i < SGX_ACCEL_SLOTS; i++) {
+		if (a->slot[i].n == n && !memcmp(a->slot[i].pages, a->tmp, n * sizeof(*a->tmp))) {
+			a->slot[i].used = ++a->tick;
+			return i;
+		}
+		if (a->slot[i].used < a->slot[lru].used)
+			lru = i;
+	}
+	sgx_accel_slot_clear(sgx, lru);
+	for (k = 0; k < n; k++) {
+		dma_addr_t dma = dma_map_page(sgx->dev, a->tmp[k], 0, PAGE_SIZE, DMA_TO_DEVICE);
+
+		if (dma_mapping_error(sgx->dev, dma)) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+		a->slot[lru].dma[k] = dma;
+		a->slot[lru].pages[k] = a->tmp[k];
+		a->slot[lru].n = k + 1;
+		ret = apple_sgx_mmu_map(sgx, SGX_ACCEL_VA + lru * SGX_ACCEL_SLOT_SIZE + k * PAGE_SIZE,
+					dma, PAGE_SIZE, SGX_PTE_CACHECONSISTENT);
+		if (ret)
+			goto fail;
+	}
+	a->slot[lru].used = ++a->tick;
+	a->remaps++;
+	return lru;
+fail:
+	sgx_accel_slot_clear(sgx, lru);
+	return ret;
+}
+
+static int sgx_accel_copy(void *priv, const struct simpledrm_accel_copy *c)
+{
+	struct apple_sgx *sgx = priv;
+	struct sgx_accel *a = sgx->accel;
+	unsigned long base = (unsigned long)c->src & PAGE_MASK;
+	u32 off = (unsigned long)c->src & ~PAGE_MASK, z = c->zoom, n, k;
+	u32 w = drm_rect_width(&c->clip), h = drm_rect_height(&c->clip), dx, dy, rot;
+	struct sgx_surf s, d;
+	ktime_t t0 = ktime_get();
+	u64 ns;
+	int ret, slot;
+
+	if (!apple_sgx_up(sgx) || !sgx->fb_w)
+		return -ENODEV;
+	if (c->scan_width != sgx->fb_w || c->scan_height != sgx->fb_h ||
+	    c->scan_pitch != sgx->fb_stride * 4 || (z != 1 && z != 2) ||
+	    (c->rotation != 90 && c->rotation != 270) || (c->src_pitch & 15) ||
+	    c->clip.x1 < 0 || c->clip.y1 < 0 || !w || !h ||
+	    c->clip.x2 > (int)c->fb_width || c->clip.y2 > (int)c->fb_height)
+		return -EINVAL;
+	n = DIV_ROUND_UP(off + c->src_pitch * c->fb_height, PAGE_SIZE);
+	if (n > SGX_ACCEL_MAX_PAGES || h * z > 2048 || w * z > 2048)
+		return -E2BIG;
+	/* the box on the scanout, as simpledrm_blit_rotated_c places it */
+	if (c->rotation == 90) {
+		dx = sgx->fb_w - c->clip.y2 * z;
+		dy = c->clip.x1 * z;
+		rot = sgx->blt_rot90;
+	} else {
+		dx = c->clip.y1 * z;
+		dy = sgx->fb_h - c->clip.x2 * z;
+		rot = sgx->blt_rot90 ^ 2;
+	}
+	if (!sgx_fb_rect_ok(sgx, dx, dy, h * z, w * z))
+		return -EINVAL;
+
+	mutex_lock(&a->lock);
+	for (k = 0; k < n; k++) {
+		const void *p = (const void *)(base + k * PAGE_SIZE);
+
+		a->tmp[k] = is_vmalloc_addr(p) ? vmalloc_to_page(p) :
+			    virt_addr_valid(p) ? virt_to_page(p) : NULL;
+		if (!a->tmp[k]) {
+			ret = -EFAULT;
+			goto out;
+		}
+	}
+	slot = sgx_accel_slot(sgx, n);
+	if (slot < 0) {
+		ret = slot;
+		goto out;
+	}
+	s.va = SGX_ACCEL_VA + slot * SGX_ACCEL_SLOT_SIZE + off +
+	       c->clip.y1 * c->src_pitch + c->clip.x1 * 4;
+	s.w = w;
+	s.h = h;
+	s.stride = c->src_pitch / 4;
+	sgx_fb_surf(sgx, &d, dx, dy, h * z, w * z);
+	ret = sgx_blt_run(sgx, &s, 0, &d, rot, NULL, BLT_SYNC, READ_ONCE(accel_cc));
+out:
+	ns = ktime_to_ns(ktime_sub(ktime_get(), t0));
+	if (ret) {
+		a->fails++;
+		dev_err_ratelimited(sgx->dev, "stage D: copy %ux%u failed: %d (CPU copies it)\n",
+				    w, h, ret);
+	} else {
+		a->copies++;
+		a->pixels += w * h;
+		a->ns += ns;
+		a->max_ns = max(a->max_ns, ns);
+	}
+	mutex_unlock(&a->lock);
+	return ret;
+}
+
+static const struct simpledrm_accel_ops sgx_accel_ops = {
+	.copy = sgx_accel_copy,
+};
+
+static int sgx_accel_show(struct seq_file *m, void *unused)
+{
+	struct apple_sgx *sgx = m->private;
+	struct sgx_accel *a = sgx->accel;
+	unsigned int i;
+
+	mutex_lock(&a->lock);
+	seq_printf(m, "registered %d copies %llu fails %llu remaps %llu upright_pixels %llu\n",
+		   a->registered, a->copies, a->fails, a->remaps, a->pixels);
+	if (a->copies)
+		seq_printf(m, "avg_us %llu max_us %llu ns_per_pixel %llu\n",
+			   div_u64(a->ns, a->copies * 1000), div_u64(a->max_ns, 1000),
+			   a->pixels ? div64_u64(a->ns, a->pixels) : 0);
+	for (i = 0; i < SGX_ACCEL_SLOTS; i++)
+		seq_printf(m, "slot %u va 0x%08x pages %u\n", i,
+			   SGX_ACCEL_VA + i * SGX_ACCEL_SLOT_SIZE, a->slot[i].n);
+	seq_printf(m, "rot90 %u accel_cc 0x%x\n", sgx->blt_rot90, READ_ONCE(accel_cc));
+	mutex_unlock(&a->lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sgx_accel);
+
+static int sgx_accel_init(struct apple_sgx *sgx)
+{
+	struct sgx_accel *a;
+	unsigned int i;
+	int ret;
+
+	a = devm_kzalloc(sgx->dev, sizeof(*a), GFP_KERNEL);
+	if (!a)
+		return -ENOMEM;
+	mutex_init(&a->lock);
+	a->tmp = devm_kcalloc(sgx->dev, SGX_ACCEL_MAX_PAGES, sizeof(*a->tmp), GFP_KERNEL);
+	if (!a->tmp)
+		return -ENOMEM;
+	for (i = 0; i < SGX_ACCEL_SLOTS; i++) {
+		a->slot[i].pages = devm_kcalloc(sgx->dev, SGX_ACCEL_MAX_PAGES,
+						sizeof(*a->slot[i].pages), GFP_KERNEL);
+		a->slot[i].dma = devm_kcalloc(sgx->dev, SGX_ACCEL_MAX_PAGES,
+					      sizeof(*a->slot[i].dma), GFP_KERNEL);
+		if (!a->slot[i].pages || !a->slot[i].dma)
+			return -ENOMEM;
+	}
+	sgx->accel = a;
+	if (!sgx->fb_w)
+		return -ENODEV;
+	ret = simpledrm_accel_register(&sgx_accel_ops, sgx);
+	if (ret)
+		return ret;
+	a->registered = true;
+	debugfs_create_file("accel", 0400, sgx->debugfs, sgx, &sgx_accel_fops);
+	return 0;
+}
+
+/* simpledrm first (waits for a copy in progress), then the mappings */
+static void sgx_accel_stop(struct apple_sgx *sgx)
+{
+	struct sgx_accel *a = sgx->accel;
+
+	if (!a)
+		return;
+	if (a->registered) {
+		simpledrm_accel_unregister(&sgx_accel_ops);
+		a->registered = false;
+	}
+}
+
+static void sgx_accel_free(struct apple_sgx *sgx)
+{
+	unsigned int i;
+
+	if (!sgx->accel)
+		return;
+	mutex_lock(&sgx->accel->lock);
+	for (i = 0; i < SGX_ACCEL_SLOTS; i++)
+		sgx_accel_slot_clear(sgx, i);
+	mutex_unlock(&sgx->accel->lock);
+}
+
+/* rmmod: nothing of the GPU's may run once its buffers are freed (devres,
+ * after remove).  The microkernel is asked to power off, as iOS's deinit
+ * does; then every core and the master's modules are held in soft reset;
+ * the power states go off after the buffers (devres order). */
+static void sgx_shutdown(struct apple_sgx *sgx)
+{
+	int ret;
+
+	mutex_lock(&sgx->lock);
+	if (sgx->irq_on) {
+		disable_irq(sgx->irq);
+		sgx->irq_on = false;
+	}
+	if (sgx->boot_result == 1) {
+		ret = sgx_power_cmd(sgx, SGX_POWERCMD_POWEROFF);
+		if (ret)
+			dev_warn(sgx->dev, "microkernel did not power off (%d); resetting anyway\n",
+				 ret);
+	}
+	sgx_write(sgx, SGX_MASTER_SOFT_RESET,
+		  SGX_MASTER_RESET_ALL | GENMASK(sgx->ncores - 1, 0));
+	udelay(10);
+	sgx->boot_result = 0;
+	mutex_unlock(&sgx->lock);
+	dev_info(sgx->dev, "GPU held in reset; power states off next\n");
+}
+
+/* stages B to D, after stage A's probe.  Each failure is reported and stops
+ * there, the driver staying bound so that debugfs can be read and rmmod
+ * cleans up. */
+static void sgx_stages(struct apple_sgx *sgx)
+{
+	int ret;
+
+	if (sgx->stage >= 3) {
+		mutex_lock(&sgx->lock);
+		ret = sgx_bufs_alloc(sgx);
+		if (!ret)
+			ret = sgx_test_map(sgx);
+		mutex_unlock(&sgx->lock);
+		if (ret) {
+			dev_err(sgx->dev, "stage C: test memory: %d; stopping at stage B\n", ret);
+			sgx->stage = 2;
+		}
+	}
+
+	mutex_lock(&sgx->lock);
+	ret = sgx_boot(sgx);
+	mutex_unlock(&sgx->lock);
+	if (ret) {
+		dev_err(sgx->dev, "stage B: FAIL: microkernel did not start (%d); see apple-sgx/regs, then rmmod\n",
+			ret);
+		return;
+	}
+	sgx_heartbeat(sgx);
+	mutex_lock(&sgx->lock);
+	/* DUMMYTRANSFER: the microkernel only writes the completion */
+	ret = sgx_tq_cmd(sgx, 0x20, 0x5a5a0b0b);
+	mutex_unlock(&sgx->lock);
+	if (ret) {
+		dev_err(sgx->dev, "stage B: FAIL: no-op transfer not completed (%d)\n", ret);
+		return;
+	}
+	dev_info(sgx->dev, "stage B: PASS: microkernel up, kernel CCB and transfer queue answer\n");
+	if (sgx->stage < 3)
+		return;
+
+	ret = sgx_selftest(sgx);
+	if (ret || sgx->stage < 4)
+		return;
+
+	if (accel_rot90 == 1 || accel_rot90 == 3)
+		sgx->blt_rot90 = accel_rot90;
+	ret = sgx_accel_init(sgx);
+	if (ret)
+		dev_err(sgx->dev, "stage D: not registered with simpledrm: %d\n", ret);
+	else
+		dev_info(sgx->dev, "stage D: simpledrm's turned copies now on the 2D engine (simpledrm.accel=0 to stop; debugfs apple-sgx/accel)\n");
+}
+
 /* ---- the device ----------------------------------------------------------- */
 
 static void sgx_power_off(void *data)
@@ -2371,8 +3382,9 @@ static int apple_sgx_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct apple_sgx *sgx;
 	struct resource *res;
-	u32 id, rev, cid, crev;
+	u32 id, rev, cid, crev, mc;
 	unsigned int n, cores;
+	bool legacy;
 	int ret;
 
 	if (clock_mode != 1 && clock_mode != 2)
@@ -2387,6 +3399,18 @@ static int apple_sgx_probe(struct platform_device *pdev)
 	spin_lock_init(&sgx->ccb_lock);
 	spin_lock_init(&sgx->blt_lock);
 	INIT_WORK(&sgx->boot_work, sgx_boot_work);
+	sgx->var = of_device_get_match_data(dev);
+	if (!sgx->var)
+		return -ENODEV;
+	sgx->clock_khz = clock_khz ? clock_khz : sgx->var->clock_khz;
+	sgx->blt_rot90 = 3;
+	legacy = stage < 0 && sgx->var->legacy_full;
+	sgx->stage = legacy ? SGX_STAGE_MAX : clamp(stage, 0, SGX_STAGE_MAX);
+	sgx->det_ctx0 = sgx->var->det_ctx0;
+	sgx->det_ctx1 = sgx->var->det_ctx1;
+	sgx->det_busy = sgx->var->det_busy;
+	/* (the P103 ADT has no brn_* property, and the 554 kext sets no
+	 * bypass bits; the property stays an A5 thing) */
 	sgx->brn_31195 = of_property_read_bool(dev->of_node, "apple,brn-31195");
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
@@ -2404,6 +3428,15 @@ static int apple_sgx_probe(struct platform_device *pdev)
 	sgx->size = resource_size(res);
 	if (sgx->size < SGX_CORE(1))
 		return dev_err_probe(dev, -EINVAL, "register window too small\n");
+	platform_set_drvdata(pdev, sgx);
+
+	/* stage 0: bound, and not one access to the GPU or its power */
+	if (sgx->stage == 0) {
+		dev_info(dev, "%s: stage 0, GPU untouched (rmmod, then insmod with stage=1 power+init, 2 +microkernel, 3 +2D test, 4 +simpledrm copies)\n",
+			 sgx->var->name);
+		return 0;
+	}
+	dev_info(dev, "%s: stage %d%s\n", sgx->var->name, sgx->stage, legacy ? " (all, the A5's default)" : "");
 
 	/* GFX_SYS, then GFX: clk_bulk enables in DT order. */
 	sgx->num_clks = devm_clk_bulk_get_all(dev, &sgx->clks);
@@ -2415,15 +3448,24 @@ static int apple_sgx_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, sgx_power_off, sgx);
 	if (ret)
 		return ret;
+	sgx->powered = true;
 
 	/* The master answers as soon as it has power.  ncores is still 0, so
 	 * only master reads get through. */
+	mc = sgx_read(sgx, SGX_MASTER_CORE);
 	id = sgx_read(sgx, SGX_MASTER_CORE_ID);
 	rev = sgx_read(sgx, SGX_MASTER_CORE_REVISION);
-	cores = SGX_CORE_ID_CORES(id);
-	if (SGX_CORE_ID_ID(id) != SGX_ID_543)
+	cores = SGX_CORE_ID_CORES(id) + sgx->var->cores_add;
+	dev_info(dev, "stage A: MASTER_CORE 0x%08x CORE_ID 0x%08x CORE_REVISION 0x%08x (rev %u.%u.%u, %u cores)\n",
+		 mc, id, rev, (rev >> 16) & 0xff, (rev >> 8) & 0xff, rev & 0xff, cores);
+	/* A dead or unclocked block reads back all ones or zeros, or what
+	 * this SoC's bus gives where nothing answers. */
+	if (id == 0 || id == ~0u || (sgx->var->dead_bus && id == sgx->var->dead_bus))
+		return dev_err_probe(dev, -ENODEV, "stage A: FAIL: CORE_ID 0x%08x -- powered?\n", id);
+	if (sgx->var->core_id && SGX_CORE_ID_ID(id) != sgx->var->core_id)
 		return dev_err_probe(dev, -ENODEV,
-				     "CORE_ID 0x%08x is not an SGX543 -- powered?\n", id);
+				     "CORE_ID 0x%08x is not an %s -- powered?\n", id,
+				     sgx->var->name);
 	if (!cores || cores > SGX_MAX_CORES || SGX_CORE(cores) > sgx->size)
 		return dev_err_probe(dev, -ENODEV,
 				     "CORE_ID 0x%08x says %u cores\n", id, cores);
@@ -2440,9 +3482,18 @@ static int apple_sgx_probe(struct platform_device *pdev)
 		crev = sgx_read(sgx, SGX_CORE(n) + SGX_CORE_REVISION);
 		if (cid != id || crev != rev)
 			return dev_err_probe(dev, -EIO,
-				"core %u: CORE_ID 0x%08x rev 0x%08x, master 0x%08x 0x%08x\n",
+				"stage A: FAIL: core %u: CORE_ID 0x%08x rev 0x%08x, master 0x%08x 0x%08x\n",
 				n, cid, crev, id, rev);
+		dev_info(dev, "stage A: core %u: CORE_ID 0x%08x CLKGATECTL 0x%08x CLKGATECTL2 0x%08x CLKGATESTATUS 0x%08x\n",
+			 n, cid, sgx_read(sgx, SGX_CORE(n) + SGX_CLKGATECTL),
+			 sgx_read(sgx, SGX_CORE(n) + SGX_CLKGATECTL2),
+			 sgx_read(sgx, SGX_CORE(n) + SGX_CLKGATESTATUS));
 	}
+	dev_info(dev, "stage A: MASTER_CORE 0x%08x CLKGATECTL 0x%08x CLKGATESTATUS 0x%08x CLKGATECTL2 0x%08x CLKGATESTATUS2 0x%08x SOFT_RESET 0x%08x SLC_CTRL 0x%08x\n",
+		 sgx_read(sgx, SGX_MASTER_CORE), sgx_read(sgx, SGX_MASTER_CLKGATECTL),
+		 sgx_read(sgx, SGX_MASTER_CLKGATESTATUS), sgx_read(sgx, SGX_MASTER_CLKGATECTL2),
+		 sgx_read(sgx, SGX_MASTER_CLKGATESTATUS2), sgx_read(sgx, SGX_MASTER_SOFT_RESET),
+		 sgx_read(sgx, SGX_MASTER_SLC_CTRL));
 
 	/* Requested now, switched on only by a microkernel boot with irq=1. */
 	sgx->irq = platform_get_irq_optional(pdev, 0);
@@ -2453,24 +3504,31 @@ static int apple_sgx_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "interrupt %d\n", sgx->irq);
 	}
 
-	dev_info(dev, "SGX543MP%u rev %u.%u.%u, %u core(s) up, clocks %s\n",
-		 sgx->ncores, (rev >> 16) & 0xff, (rev >> 8) & 0xff, rev & 0xff,
-		 sgx->ncores, clock_mode == 1 ? "on" : "auto");
+	dev_info(dev, "%sMP%u rev %u.%u.%u, %u core(s) up, clocks %s, timer %u kHz\n",
+		 sgx->var->name, sgx->ncores, (rev >> 16) & 0xff, (rev >> 8) & 0xff,
+		 rev & 0xff, sgx->ncores, clock_mode == 1 ? "on" : "auto", sgx->clock_khz);
 
 	sgx->debugfs = debugfs_create_dir("apple-sgx", NULL);
 	debugfs_create_file("regs", 0400, sgx->debugfs, sgx, &sgx_regs_fops);
 	debugfs_create_file("boot", 0200, sgx->debugfs, sgx, &sgx_boot_fops);
 	debugfs_create_file("cmd", 0200, sgx->debugfs, sgx, &sgx_cmd_fops);
 	debugfs_create_file("mem", 0600, sgx->debugfs, sgx, &sgx_mem_fops);
-	platform_set_drvdata(pdev, sgx);
+	dev_info(dev, "stage A: PASS%s\n", sgx->stage > 1 ? "" : " (stage=2 next: the microkernel)");
 
-	ret = apple_sgx_drm_init(sgx);
-	if (ret) {
-		debugfs_remove_recursive(sgx->debugfs);
-		return dev_err_probe(dev, ret, "render node\n");
+	if (render_node > 0 || (render_node < 0 && sgx->var->legacy_full)) {
+		ret = apple_sgx_drm_init(sgx);
+		if (ret) {
+			debugfs_remove_recursive(sgx->debugfs);
+			return dev_err_probe(dev, ret, "render node\n");
+		}
 	}
-	if (autoboot)
-		schedule_work(&sgx->boot_work);
+	if (legacy) {
+		if (autoboot)
+			schedule_work(&sgx->boot_work);
+		return 0;
+	}
+	if (sgx->stage >= 2)
+		sgx_stages(sgx);
 	return 0;
 }
 
@@ -2478,13 +3536,19 @@ static void apple_sgx_remove(struct platform_device *pdev)
 {
 	struct apple_sgx *sgx = platform_get_drvdata(pdev);
 
+	if (!sgx->powered)	/* stage 0: nothing was touched */
+		return;
+	sgx_accel_stop(sgx);
 	cancel_work_sync(&sgx->boot_work);
 	apple_sgx_drm_fini(sgx);
 	debugfs_remove_recursive(sgx->debugfs);
+	sgx_shutdown(sgx);
+	sgx_accel_free(sgx);
 }
 
 static const struct of_device_id apple_sgx_of_match[] = {
-	{ .compatible = "apple,s5l8940x-sgx" },
+	{ .compatible = "apple,s5l8940x-sgx", .data = &sgx_543 },
+	{ .compatible = "apple,s5l8955x-sgx", .data = &sgx_554 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_sgx_of_match);
@@ -2501,6 +3565,7 @@ static struct platform_driver apple_sgx_driver = {
 };
 module_platform_driver(apple_sgx_driver);
 
-MODULE_DESCRIPTION("Apple S5L8940X PowerVR SGX543MP2: microkernel, queues, render node");
+MODULE_DESCRIPTION("Apple S5L8940X/S5L8955X PowerVR SGX543MP2/SGX554MP4: microkernel, queues, render node");
 MODULE_FIRMWARE(SGX_FW_NAME);
+MODULE_FIRMWARE("apple/sgx554.fw");
 MODULE_LICENSE("GPL");

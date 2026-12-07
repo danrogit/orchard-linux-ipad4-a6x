@@ -547,7 +547,7 @@ static int sgx_ioctl_get_param(struct drm_device *drm, void *data, struct drm_fi
 		args->value = sgx->ncores;
 		break;
 	case APPLE_SGX_PARAM_CLOCK_KHZ:
-		args->value = SGX_CLOCK_KHZ;
+		args->value = sgx->clock_khz;
 		break;
 	case APPLE_SGX_PARAM_UKERNEL_UP:
 		args->value = apple_sgx_up(sgx);
@@ -752,7 +752,7 @@ static enum hrtimer_restart sgx_poll(struct hrtimer *timer)
 		job = sdrm->active[0];
 		if (!job->ta_done && (s32)(READ_ONCE(*done) - job->seq) >= 0)
 			job->ta_done = true;
-		if (job->ta_done && !READ_ONCE(job->details[0x24 / 4])) {
+		if (job->ta_done && !READ_ONCE(job->details[sdrm->sgx->det_busy / 4])) {
 			fences[nfences++] = job->hw_fence;
 			job->hw_fence = NULL;
 			for (i = 1; i < sdrm->nactive; i++)
