@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Danro / danrogit
 
+#ifdef CONFIG_ARM
+#include <asm/cacheflush.h>
+#endif
 #include <linux/clk.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/of_clk.h>
 #include <linux/minmax.h>
 #include <linux/of_address.h>
@@ -8,12 +14,14 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/regulator/consumer.h>
+#include <linux/seq_file.h>
 
 #include <drm/drm_aperture.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc_helper.h>
+#include <drm/drm_debugfs.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
@@ -27,6 +35,7 @@
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_panic.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/simpledrm_accel.h>
 
 #define DRIVER_NAME	"simpledrm"
 #define DRIVER_DESC	"DRM driver for simple-framebuffer platform devices"
@@ -250,7 +259,15 @@ struct simpledrm_device {
 	unsigned int rotation;
 	unsigned int scan_width, scan_height;
 	unsigned int zoom;
+	bool scanout_wb;
 	u32 *row;
+
+	/* turned-copy timing, shown in debugfs dri/N/simpledrm_copy */
+	struct {
+		u64 updates, pixels, ns, neon_pixels;
+		u64 last_ns, last_pixels, max_ns;
+		u64 accel_pixels, accel_fails;
+	} copy_stats;
 
 	/* memory management */
 	struct iosys_map screen_base;
@@ -631,12 +648,51 @@ static int simpledrm_primary_plane_helper_atomic_check(struct drm_plane *plane,
 
 #define SIMPLEDRM_TILE 32
 
+#if IS_BUILTIN(CONFIG_DRM_SIMPLEDRM) && IS_ENABLED(CONFIG_ARM) && \
+	IS_ENABLED(CONFIG_KERNEL_MODE_NEON)
+#include <asm/neon.h>
+#include <asm/simd.h>
+#include "simpledrm_neon.h"
+#define SIMPLEDRM_NEON 1
+#else
+#define SIMPLEDRM_NEON 0
+#endif
+
+/*
+ * The NEON copy's tile: 16 upright columns (one 64-byte line of each source
+ * row) by 128 upright rows.  Each 4-column step writes 4 * zoom scanout rows
+ * as runs of 128 * zoom pixels, ascending.  NEON is held for one band of
+ * SIMPLEDRM_NEON_TY rows across the clip, so preemption stays off for about
+ * a millisecond at most.
+ */
+#define SIMPLEDRM_NEON_TX 16
+#define SIMPLEDRM_NEON_TY 128
+
+static bool simpledrm_neon = true;
+module_param_named(neon, simpledrm_neon, bool, 0644);
+MODULE_PARM_DESC(neon, "Use the NEON turned copy when the kernel has it (default on; 0 = C copy)");
+
+static bool simpledrm_copy_log;
+module_param_named(copy_log, simpledrm_copy_log, bool, 0644);
+MODULE_PARM_DESC(copy_log, "Log the time of each turned update (rate limited)");
+
 /*
  * A turned scanout can also be presented at a fraction of its size, each
  * pixel then copied as a ZOOM x ZOOM block: compositors and clients without a
  * GPU then draw a quarter of the pixels at zoom 2.
  */
 static unsigned int simpledrm_zoom = 1;
+
+/*
+ * Map a memory-region scanout write-back cacheable instead of write-combined,
+ * and clean the rows each turned copy wrote to the point of coherency.  On the
+ * iPad 4 (A6X) a full 768x1024 frame at zoom 2 (12 MB written, turned) took
+ * 50 ms into write-combined memory; cached stores plus a cache clean of the
+ * same rows are several times faster.  0 keeps the write-combined mapping.
+ */
+static bool simpledrm_wb;
+module_param_named(wb, simpledrm_wb, bool, 0444);
+MODULE_PARM_DESC(wb, "Map a memory-region scanout cacheable and clean what each update wrote (ARM)");
 module_param_named(zoom, simpledrm_zoom, uint, 0444);
 MODULE_PARM_DESC(zoom, "Present a turned scanout at 1/zoom size, pixels enlarged in the copy (1 or 2)");
 
@@ -650,8 +706,8 @@ MODULE_PARM_DESC(zoom, "Present a turned scanout at 1/zoom size, pixels enlarged
  * sdev->row and copied at once, so that a write-combined scanout sees runs.
  * At zoom z the run holds each pixel z times and is written to z rows.
  */
-static void simpledrm_blit_rotated(struct simpledrm_device *sdev, const u8 *src,
-				   unsigned int src_pitch, const struct drm_rect *clip)
+static void simpledrm_blit_rotated_c(struct simpledrm_device *sdev, const u8 *src,
+				     unsigned int src_pitch, const struct drm_rect *clip)
 {
 	unsigned int z = sdev->zoom, tx, ty, x, i;
 
@@ -689,6 +745,227 @@ static void simpledrm_blit_rotated(struct simpledrm_device *sdev, const u8 *src,
 	}
 }
 
+#if SIMPLEDRM_NEON
+/*
+ * The NEON copy of CLIP (its edges multiples of 4) straight into a memory
+ * scanout.  Returns false, having copied nothing, if NEON cannot be used.
+ */
+static bool simpledrm_blit_rotated_neon(struct simpledrm_device *sdev, const u8 *src,
+					unsigned int src_pitch, const struct drm_rect *clip)
+{
+	unsigned int z = sdev->zoom, tx, ty;
+	int dpitch = sdev->pitch / 4;
+	u32 *scan = sdev->screen_base.vaddr;
+
+	if (!READ_ONCE(simpledrm_neon) || sdev->screen_base.is_iomem || (sdev->pitch & 3) ||
+	    ((clip->x1 | clip->x2 | clip->y1 | clip->y2) & 3) || !may_use_simd())
+		return false;
+
+	for (ty = clip->y1; ty < clip->y2; ty += SIMPLEDRM_NEON_TY) {
+		unsigned int h = min_t(unsigned int, SIMPLEDRM_NEON_TY, clip->y2 - ty);
+
+		kernel_neon_begin();
+		for (tx = clip->x1; tx < clip->x2; tx += SIMPLEDRM_NEON_TX) {
+			unsigned int w = min_t(unsigned int, SIMPLEDRM_NEON_TX, clip->x2 - tx);
+			const u8 *s = src + ty * src_pitch + tx * 4;
+
+			if (sdev->rotation == 90)
+				/* upright (x, y) -> row x*z, column scan_width - (y+1)*z */
+				simpledrm_neon_turn(scan + tx * z * dpitch +
+						    (sdev->scan_width - (ty + h) * z),
+						    dpitch, z * dpitch, s, src_pitch, w, h, z, 1);
+			else
+				/* upright (x, y) -> row scan_height - (x+1)*z, column y*z */
+				simpledrm_neon_turn(scan + (sdev->scan_height - (tx + 1) * z) * dpitch +
+						    ty * z,
+						    dpitch, -(int)(z * dpitch), s, src_pitch, w, h, z, 0);
+		}
+		kernel_neon_end();
+	}
+	return true;
+}
+#endif
+
+#ifdef CONFIG_ARM
+/*
+ * A cached scanout: push what a turned copy of CLIP wrote out to memory,
+ * where the display controller reads it.  A clip covering less than half of
+ * each scanout row is cleaned row by row, so a small update does not clean
+ * whole rows.
+ */
+static void simpledrm_clean_rotated(struct simpledrm_device *sdev, const struct drm_rect *clip)
+{
+	unsigned int z = sdev->zoom, first, last, start, len, r;
+	u8 *base = sdev->screen_base.vaddr;
+
+	if (sdev->rotation == 90) {
+		first = clip->x1 * z;
+		last = clip->x2 * z;
+		start = sdev->scan_width - clip->y2 * z;
+	} else {
+		first = sdev->scan_height - clip->x2 * z;
+		last = sdev->scan_height - clip->x1 * z;
+		start = clip->y1 * z;
+	}
+	len = (clip->y2 - clip->y1) * z * 4;
+	if (len * 2 >= sdev->pitch) {
+		__cpuc_flush_dcache_area(base + first * sdev->pitch,
+					 (last - first) * sdev->pitch);
+		return;
+	}
+	for (r = first; r < last; r++)
+		__cpuc_flush_dcache_area(base + r * sdev->pitch + start * 4, len);
+}
+#endif
+
+/*
+ * Copy CLIP turned (and zoomed) to the scanout: with NEON when it can, the
+ * clip then widened to multiples of 4 (the shadow buffer holds the whole
+ * current frame, so copying a few more unchanged pixels is harmless), else
+ * with the C copy.  Then clean a cached scanout.  Returns the upright pixels
+ * copied with NEON.
+ */
+static unsigned int simpledrm_blit_rotated(struct simpledrm_device *sdev, const u8 *src,
+					   unsigned int src_pitch, const struct drm_rect *clip,
+					   unsigned int fb_width, unsigned int fb_height)
+{
+	struct drm_rect c = *clip;
+	unsigned int neon_px = 0;
+
+#if SIMPLEDRM_NEON
+	struct drm_rect a;
+	unsigned int maxw = min_t(unsigned int, fb_width, sdev->mode.hdisplay);
+	unsigned int maxh = min_t(unsigned int, fb_height, sdev->mode.vdisplay);
+
+	a.x1 = c.x1 & ~3;
+	a.y1 = c.y1 & ~3;
+	a.x2 = min_t(unsigned int, ALIGN(c.x2, 4), maxw);
+	a.y2 = min_t(unsigned int, ALIGN(c.y2, 4), maxh);
+	if (a.x2 > a.x1 && a.y2 > a.y1 &&
+	    simpledrm_blit_rotated_neon(sdev, src, src_pitch, &a)) {
+		c = a;
+		neon_px = drm_rect_width(&c) * drm_rect_height(&c);
+	} else
+#endif
+		simpledrm_blit_rotated_c(sdev, src, src_pitch, &c);
+
+#ifdef CONFIG_ARM
+	if (sdev->scanout_wb)
+		simpledrm_clean_rotated(sdev, &c);
+#endif
+	return neon_px;
+}
+
+/*
+ * The turned copy on another engine (include/drm/simpledrm_accel.h): on the
+ * iPad 4 apple-sgx registers its 2D engine at stage=4.  Built in only, so
+ * the module that registers can link against it.
+ */
+static bool simpledrm_accel_on = true;
+module_param_named(accel, simpledrm_accel_on, bool, 0644);
+MODULE_PARM_DESC(accel, "Let a registered GPU do the turned copy (default on; 0 = CPU always)");
+
+static DEFINE_MUTEX(simpledrm_accel_lock);
+static const struct simpledrm_accel_ops *simpledrm_accel_ops;
+static void *simpledrm_accel_priv;
+
+int simpledrm_accel_register(const struct simpledrm_accel_ops *ops, void *priv)
+{
+	int ret = 0;
+
+	mutex_lock(&simpledrm_accel_lock);
+	if (simpledrm_accel_ops) {
+		ret = -EBUSY;
+	} else {
+		simpledrm_accel_priv = priv;
+		WRITE_ONCE(simpledrm_accel_ops, ops);
+	}
+	mutex_unlock(&simpledrm_accel_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(simpledrm_accel_register);
+
+/* Waits for a copy in progress: after it, ops is never called again. */
+void simpledrm_accel_unregister(const struct simpledrm_accel_ops *ops)
+{
+	mutex_lock(&simpledrm_accel_lock);
+	if (simpledrm_accel_ops == ops) {
+		WRITE_ONCE(simpledrm_accel_ops, NULL);
+		simpledrm_accel_priv = NULL;
+	}
+	mutex_unlock(&simpledrm_accel_lock);
+}
+EXPORT_SYMBOL_GPL(simpledrm_accel_unregister);
+
+/* The clip by the registered engine; false: the CPU has to copy it. */
+static bool simpledrm_accel_copy(struct simpledrm_device *sdev, const u8 *src,
+				 unsigned int src_pitch, const struct drm_rect *clip,
+				 unsigned int fb_width, unsigned int fb_height)
+{
+	struct simpledrm_accel_copy c;
+	bool done = false;
+
+	if (!READ_ONCE(simpledrm_accel_on) || !READ_ONCE(simpledrm_accel_ops))
+		return false;
+	c.src = src;
+	c.src_pitch = src_pitch;
+	c.fb_width = min_t(unsigned int, fb_width, sdev->mode.hdisplay);
+	c.fb_height = min_t(unsigned int, fb_height, sdev->mode.vdisplay);
+	c.clip = *clip;
+	c.clip.x2 = min_t(int, c.clip.x2, c.fb_width);
+	c.clip.y2 = min_t(int, c.clip.y2, c.fb_height);
+	if (c.clip.x1 < 0 || c.clip.y1 < 0 || c.clip.x2 <= c.clip.x1 || c.clip.y2 <= c.clip.y1)
+		return false;
+	c.fb_width = fb_width;
+	c.fb_height = fb_height;
+	c.rotation = sdev->rotation;
+	c.zoom = sdev->zoom;
+	c.scan_width = sdev->scan_width;
+	c.scan_height = sdev->scan_height;
+	c.scan_pitch = sdev->pitch;
+
+	mutex_lock(&simpledrm_accel_lock);
+	if (simpledrm_accel_ops) {
+#ifdef CONFIG_ARM
+		/* what the compositor wrote through the cache, out to memory,
+		 * where the GPU reads it */
+		__cpuc_flush_dcache_area((void *)(src + c.clip.y1 * src_pitch + c.clip.x1 * 4),
+					 (c.clip.y2 - c.clip.y1 - 1) * src_pitch +
+					 (c.clip.x2 - c.clip.x1) * 4);
+#endif
+		done = !simpledrm_accel_ops->copy(simpledrm_accel_priv, &c);
+	}
+	mutex_unlock(&simpledrm_accel_lock);
+	if (!done)
+		sdev->copy_stats.accel_fails++;
+	return done;
+}
+
+static int __maybe_unused simpledrm_copy_stats_show(struct seq_file *m, void *data)
+{
+	struct drm_debugfs_entry *entry = m->private;
+	struct simpledrm_device *sdev = simpledrm_device_of_dev(entry->dev);
+	u64 px = sdev->copy_stats.pixels, ns = sdev->copy_stats.ns;
+	u64 full = (u64)sdev->mode.hdisplay * sdev->mode.vdisplay;
+
+	seq_printf(m, "rotation %u zoom %u wb %d neon_built %d neon_param %d\n",
+		   sdev->rotation, sdev->zoom, sdev->scanout_wb, SIMPLEDRM_NEON,
+		   READ_ONCE(simpledrm_neon));
+	seq_printf(m, "updates %llu upright_pixels %llu neon_pixels %llu total_us %llu\n",
+		   sdev->copy_stats.updates, px, sdev->copy_stats.neon_pixels,
+		   div_u64(ns, 1000));
+	seq_printf(m, "last_us %llu last_pixels %llu max_us %llu\n",
+		   div_u64(sdev->copy_stats.last_ns, 1000), sdev->copy_stats.last_pixels,
+		   div_u64(sdev->copy_stats.max_ns, 1000));
+	if (px)
+		seq_printf(m, "ns_per_upright_pixel %llu full_frame_us %llu\n",
+			   div64_u64(ns, px), div64_u64(ns * full, px));
+	seq_printf(m, "accel_param %d accel_registered %d accel_pixels %llu accel_fails %llu\n",
+		   READ_ONCE(simpledrm_accel_on), !!READ_ONCE(simpledrm_accel_ops),
+		   sdev->copy_stats.accel_pixels, sdev->copy_stats.accel_fails);
+	return 0;
+}
+
 static void simpledrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 							 struct drm_atomic_state *state)
 {
@@ -700,6 +977,7 @@ static void simpledrm_primary_plane_helper_atomic_update(struct drm_plane *plane
 	struct simpledrm_device *sdev = simpledrm_device_of_dev(dev);
 	struct drm_atomic_helper_damage_iter iter;
 	struct drm_rect damage;
+	u64 t0 = 0, px = 0, neon_px = 0;
 	int ret, idx;
 
 	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
@@ -708,6 +986,9 @@ static void simpledrm_primary_plane_helper_atomic_update(struct drm_plane *plane
 
 	if (!drm_dev_enter(dev, &idx))
 		goto out_drm_gem_fb_end_cpu_access;
+
+	if (sdev->rotation)
+		t0 = ktime_get_ns();
 
 	drm_atomic_helper_damage_iter_init(&iter, old_plane_state, plane_state);
 	drm_atomic_for_each_plane_damage(&iter, &damage) {
@@ -721,14 +1002,39 @@ static void simpledrm_primary_plane_helper_atomic_update(struct drm_plane *plane
 			/* only the native format is offered when rotated */
 			if (fb->format != sdev->format || shadow_plane_state->data[0].is_iomem)
 				continue;
-			simpledrm_blit_rotated(sdev, shadow_plane_state->data[0].vaddr,
-					       fb->pitches[0], &damage);
+			if (simpledrm_accel_copy(sdev, shadow_plane_state->data[0].vaddr,
+						 fb->pitches[0], &damage, fb->width, fb->height)) {
+				px += drm_rect_width(&damage) * drm_rect_height(&damage);
+				sdev->copy_stats.accel_pixels +=
+					drm_rect_width(&damage) * drm_rect_height(&damage);
+				continue;
+			}
+			neon_px += simpledrm_blit_rotated(sdev, shadow_plane_state->data[0].vaddr,
+							  fb->pitches[0], &damage,
+							  fb->width, fb->height);
+			px += drm_rect_width(&damage) * drm_rect_height(&damage);
 			continue;
 		}
 
 		iosys_map_incr(&dst, drm_fb_clip_offset(sdev->pitch, sdev->format, &dst_clip));
 		drm_fb_blit(&dst, &sdev->pitch, sdev->format->format, shadow_plane_state->data,
 			    fb, &damage, &shadow_plane_state->fmtcnv_state);
+	}
+
+	if (sdev->rotation && px) {
+		u64 ns = ktime_get_ns() - t0;
+
+		sdev->copy_stats.updates++;
+		sdev->copy_stats.pixels += px;
+		sdev->copy_stats.neon_pixels += neon_px;
+		sdev->copy_stats.ns += ns;
+		sdev->copy_stats.last_ns = ns;
+		sdev->copy_stats.last_pixels = px;
+		if (ns > sdev->copy_stats.max_ns)
+			sdev->copy_stats.max_ns = ns;
+		if (READ_ONCE(simpledrm_copy_log))
+			pr_info_ratelimited("simpledrm: turned update %llu px (%s) in %llu us\n",
+					    px, neon_px ? "neon" : "c", div_u64(ns, 1000));
 	}
 
 	drm_dev_exit(idx);
@@ -980,6 +1286,7 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 		drm_info(dev, "scanout %ux%u turned %u degrees: presenting %dx%d (zoom %u)\n",
 			 sdev->scan_width, sdev->scan_height, sdev->rotation, width, height,
 			 sdev->zoom);
+		drm_debugfs_add_file(dev, "simpledrm_copy", simpledrm_copy_stats_show, NULL);
 	} else if (simpledrm_zoom != 1) {
 		drm_warn(dev, "zoom needs a turned scanout; ignored\n");
 	}
@@ -1006,7 +1313,9 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 
 		drm_dbg(dev, "using system memory framebuffer at %pr\n", mem);
 
-		screen_base = devm_memremap(dev->dev, mem->start, resource_size(mem), MEMREMAP_WC);
+		screen_base = devm_memremap(dev->dev, mem->start, resource_size(mem),
+					    simpledrm_wb ? MEMREMAP_WB : MEMREMAP_WC);
+		sdev->scanout_wb = simpledrm_wb && IS_ENABLED(CONFIG_ARM);
 		if (IS_ERR(screen_base))
 			return screen_base;
 
