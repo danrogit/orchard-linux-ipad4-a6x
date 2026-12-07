@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Danro / danrogit
 /*
  * Apple S5L H2FMI + Hynix PPN NAND.
  *
@@ -844,6 +845,9 @@ static int h2fmi_read_geometry(struct h2fmi *fmi, struct h2fmi_bus *b)
 	if (!ret)
 		ret = h2fmi_parse_geometry(b->page, H2FMI_PARAMS_SIZE,
 					   &b->geometry);
+	if (ret == -EOPNOTSUPP)	/* an unknown package: show what it reported */
+		print_hex_dump(KERN_INFO, "h2fmi params: ", DUMP_PREFIX_OFFSET,
+			       16, 4, b->page, 0x80, false);
 	mutex_unlock(&b->lock);
 	return ret;
 }
@@ -1179,6 +1183,80 @@ static int h2fmi_ppn_read(void *priv, unsigned int bus, unsigned int cau,
 	return ret;
 }
 
+/*
+ * Read-only page peek for bring-up of an unqualified package: debugfs
+ * apple-h2fmi-peek/page takes "bus cau block page view" (view 1 = the SLC
+ * context view) and then reads back 16384 data bytes, 64 OOB bytes and the
+ * status byte. It only ever issues the read transaction.
+ */
+static struct h2fmi *h2fmi_peek_fmi;
+static DEFINE_MUTEX(h2fmi_peek_lock);
+static unsigned int h2fmi_peek_sel[5];
+static u8 *h2fmi_peek_buf;	/* data, oob, status */
+
+static ssize_t h2fmi_peek_write(struct file *f, const char __user *ubuf,
+				size_t len, loff_t *pos)
+{
+	char kbuf[64];
+	unsigned int v[5];
+
+	if (len >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, ubuf, len))
+		return -EFAULT;
+	kbuf[len] = 0;
+	if (sscanf(kbuf, "%u %u %u %u %u", &v[0], &v[1], &v[2], &v[3], &v[4]) != 5)
+		return -EINVAL;
+	mutex_lock(&h2fmi_peek_lock);
+	memcpy(h2fmi_peek_sel, v, sizeof(v));
+	mutex_unlock(&h2fmi_peek_lock);
+	return len;
+}
+
+static ssize_t h2fmi_peek_read(struct file *f, char __user *ubuf,
+			       size_t len, loff_t *pos)
+{
+	const size_t total = H2FMI_PAGE_DATA + H2FMI_PAGE_OOB + 1;
+	ssize_t ret;
+
+	if (!h2fmi_peek_fmi || !h2fmi_peek_buf)
+		return -ENODEV;
+	mutex_lock(&h2fmi_peek_lock);
+	if (*pos == 0) {
+		u8 *d = h2fmi_peek_buf, *o = d + H2FMI_PAGE_DATA, *st = o + H2FMI_PAGE_OOB;
+		int r = h2fmi_ppn_read(h2fmi_peek_fmi, h2fmi_peek_sel[0],
+				       h2fmi_peek_sel[1], h2fmi_peek_sel[2],
+				       h2fmi_peek_sel[3], h2fmi_peek_sel[4] != 0,
+				       d, o, st);
+		if (r && r != -EIO) {
+			mutex_unlock(&h2fmi_peek_lock);
+			return r;
+		}
+	}
+	ret = simple_read_from_buffer(ubuf, len, pos, h2fmi_peek_buf, total);
+	mutex_unlock(&h2fmi_peek_lock);
+	return ret;
+}
+
+static const struct file_operations h2fmi_peek_fops = {
+	.owner = THIS_MODULE,
+	.write = h2fmi_peek_write,
+	.read = h2fmi_peek_read,
+	.llseek = default_llseek,
+};
+
+static void h2fmi_peek_init(struct h2fmi *fmi)
+{
+	struct dentry *dir;
+
+	h2fmi_peek_buf = devm_kzalloc(fmi->dev, H2FMI_PAGE_DATA + H2FMI_PAGE_OOB + 1, GFP_KERNEL);
+	if (!h2fmi_peek_buf)
+		return;
+	h2fmi_peek_fmi = fmi;
+	dir = debugfs_create_dir("apple-h2fmi-peek", NULL);
+	debugfs_create_file("page", 0600, dir, NULL, &h2fmi_peek_fops);
+}
+
 static int h2fmi_ppn_program(void *priv, unsigned int bus, unsigned int cau,
 			     unsigned int block, unsigned int page,
 			     const u8 *data, const u8 *oob)
@@ -1285,6 +1363,11 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	return ret;
 }
 
+static bool h2fmi_is_p103(const struct h2fmi_geometry *g)
+{
+	return g->caus == 4 && g->blocks == 1056 && g->pages == 256 && g->slc_pages == 128;
+}
+
 static int h2fmi_register_sftl(struct h2fmi *fmi)
 {
 	const struct h2fmi_geometry *g = &fmi->bus[0].geometry;
@@ -1299,23 +1382,22 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 		.pages = g->pages,
 	};
 
-	/* The recovery supports the measured 64 GB and 16 GB profiles. */
+	/* Only the P105 profiles have program callbacks. */
 	if (!IS_ENABLED(CONFIG_MTD_APPLE_SFTL) ||
 	    !((g->caus == 8 && g->blocks == 2088 && g->pages == 128 && g->slc_pages == 64) ||
-	      (g->caus == 2 && g->blocks == 1064 && g->pages == 256 && g->slc_pages == 128)))
+	      (g->caus == 2 && g->blocks == 1064 && g->pages == 256 && g->slc_pages == 128) ||
+	      h2fmi_is_p103(g)))
 		return 0;
 	fmi->ppn_ops.read_page = h2fmi_ppn_read;
-	fmi->ppn_ops.program_page = h2fmi_ppn_program;
-	/*
-	 * Erase follows the discovered geometry. SFTL verifies every erased
-	 * block blank in both views and checks its accounting before reuse.
-	 */
-	if (h2fmi_erase_geometry_valid(g))
-		fmi->ppn_ops.erase_block = h2fmi_ppn_erase;
-	else
-		dev_info(fmi->dev,
-			 "PPN geometry %u CAUs x %u blocks x %u pages has no valid erase extent; reclamation stays off\n",
-			 g->caus, g->blocks, g->pages);
+	if (!h2fmi_is_p103(g)) {
+		fmi->ppn_ops.program_page = h2fmi_ppn_program;
+		if (h2fmi_erase_geometry_valid(g))
+			fmi->ppn_ops.erase_block = h2fmi_ppn_erase;
+		else
+			dev_info(fmi->dev,
+				 "PPN geometry %u CAUs x %u blocks x %u pages has no valid erase extent; reclamation stays off\n",
+				 g->caus, g->blocks, g->pages);
+	}
 	fmi->sftl = platform_device_register_data(fmi->dev, "apple-sftl",
 						 PLATFORM_DEVID_AUTO,
 						 &provider, sizeof(provider));
@@ -1481,6 +1563,11 @@ static int h2fmi_setup_mtd(struct h2fmi *fmi, int idx)
 	/* Page metadata is MTD OOB.  Pages are programmed whole, data and OOB
 	 * together; there is no erase. */
 	mtd->flags = MTD_WRITEABLE | MTD_NO_ERASE;
+	/* The P103 package is not qualified for programming: a read-only device. */
+	if (h2fmi_is_p103(g))
+		mtd->flags = MTD_NO_ERASE;
+	if (h2fmi_is_p103(g) && !h2fmi_peek_fmi)
+		h2fmi_peek_init(fmi);
 	mtd->erasesize = g->pages * H2FMI_PAGE_DATA;
 	mtd->size = (u64)g->blocks * mtd->erasesize;
 	mtd->writesize = H2FMI_PAGE_DATA;
@@ -1498,7 +1585,8 @@ static int h2fmi_setup_mtd(struct h2fmi *fmi, int idx)
 
 	/* _read_oob only: add_mtd_device() rejects a driver that has both. */
 	mtd->_read_oob = h2fmi_mtd_read_oob;
-	mtd->_write_oob = h2fmi_mtd_write_oob;
+	if (mtd->flags & MTD_WRITEABLE)
+		mtd->_write_oob = h2fmi_mtd_write_oob;
 	mtd->_block_isbad = h2fmi_mtd_block_isbad;
 
 	return mtd_device_register(mtd, NULL, 0);

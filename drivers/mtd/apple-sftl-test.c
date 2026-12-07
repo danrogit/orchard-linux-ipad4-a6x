@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Danro / danrogit
 /* Synthetic VFL/SFTL medium. No firmware or captured device bytes. */
 #include <kunit/test.h>
 #include <linux/errno.h>
@@ -3589,6 +3590,160 @@ static void t16_meta(u8 *meta, u8 kind, u8 flags, u64 sequence, u32 key, u32 hig
 	put_unaligned_le32(high, meta + 12);
 }
 
+/* Bank 0 page 58 references these pages in logical lane order. */
+static const u8 p103_table_page[] = { 41, 43, 45, 47, 49, 51, 53, 39 };
+
+/* Nonzero LE16 entries from each selected table. Zero value terminates. */
+static const struct {
+	u16 block, value;
+} p103_usage[8][13] = {
+	{
+		{ 0, 0xb002 }, { 248, 0xbffe }, { 591, 0xbffe }, { 946, 0xbffe },
+		{ 1048, 0xbffe }, { 1049, 0xbffe }, { 1051, 0xbff0 }, { 1052, 0xbff0 },
+		{ 1053, 0xb003 }, { 1054, 0xb003 }, { 1055, 0xbff1 },
+	},
+	{
+		{ 0, 0xb002 }, { 248, 0xbffe }, { 546, 0xbffe }, { 826, 0xbffe },
+		{ 979, 0xbffe }, { 980, 0xbffe }, { 1051, 0xbff0 }, { 1052, 0xbff0 },
+		{ 1053, 0xb003 }, { 1054, 0xb003 }, { 1055, 0xbff1 },
+	},
+	{
+		{ 0, 0xbffe }, { 360, 0xbffe }, { 508, 0xbffe }, { 595, 0xbffe },
+		{ 946, 0xbffe }, { 1048, 0xbffe }, { 1049, 0xbffe }, { 1051, 0xbff0 },
+		{ 1052, 0xb003 }, { 1053, 0xb003 }, { 1054, 0xc101 }, { 1055, 0xbff1 },
+	},
+	{
+		{ 0, 0xbffe }, { 508, 0xbffe }, { 645, 0xbffe }, { 646, 0xbffe },
+		{ 748, 0xbffe }, { 921, 0xbffe }, { 980, 0xbffe }, { 1052, 0xb003 },
+		{ 1053, 0xb003 }, { 1054, 0xc105 }, { 1055, 0xbff1 },
+	},
+	{
+		{ 0, 0xbff0 }, { 256, 0xbffe }, { 1052, 0xb003 }, { 1053, 0xb003 },
+		{ 1054, 0xc105 }, { 1055, 0xbff1 },
+	},
+	{
+		{ 0, 0xbff0 }, { 256, 0xbffe }, { 513, 0xbffe }, { 1052, 0xb003 },
+		{ 1053, 0xb003 }, { 1054, 0xc104 }, { 1055, 0xbff1 },
+	},
+	{
+		{ 0, 0xbff0 }, { 856, 0xbffe }, { 1052, 0xb003 }, { 1053, 0xb003 },
+		{ 1054, 0xc104 }, { 1055, 0xbff1 },
+	},
+	{
+		{ 0, 0xbff0 }, { 513, 0xbffe }, { 1052, 0xbff0 }, { 1053, 0xb003 },
+		{ 1054, 0xb003 }, { 1055, 0xbff1 },
+	},
+};
+
+/* Replay the seed, selected global and its eight tables. Omitted SLC
+ * history reads as erased. Normal blocks 1 and 248 are synthetic.
+ */
+static int p103_read_page(void *priv, unsigned int bus, unsigned int cau,
+			  unsigned int block, unsigned int page, bool context,
+			  u8 *data, u8 *oob, u8 *status)
+{
+	bool seed_only = *(bool *)priv;
+	unsigned int lane = 2 * cau + bus, i;
+
+	if (bus >= 2 || cau >= 4 || block >= 1056 || page >= (context ? 128 : 256))
+		return -ERANGE;
+	memset(data, 0xff, APPLE_PPN_PAGE_SIZE);
+	memset(oob, 0xff, APPLE_PPN_OOB_SIZE);
+	*status = 0x49;
+	if (context) {
+		unsigned int table;
+
+		if (block != 1055)
+			return -ERANGE;
+
+		for (table = 0; table < ARRAY_SIZE(p103_table_page); table++)
+			if (page == p103_table_page[table])
+				break;
+		if (lane >= 4 || (page && (seed_only ||
+		    (page != 58 && table == ARRAY_SIZE(p103_table_page)))))
+			return 0;
+		*status = 0x40;
+		memset(oob, 0, 16);
+		oob[0] = 0x20;
+		put_unaligned_le32(U32_MAX - page, oob + 4);
+		if (!page || page == 58) {
+			memset(data, 0, APPLE_PPN_PAGE_SIZE);
+			memset(data, 0xff, 12);
+			oob[1] = oob[2] = 0xff;
+			put_unaligned_le16(1052, data + 12);
+			put_unaligned_le16(1052, data + 14);
+			if (page) {
+				put_unaligned_le32(0x773594, data + 4);
+				put_unaligned_le16(0, data + 8);
+				put_unaligned_le16(16, data + 10);
+			}
+			for (i = 0; i < 8; i++) {
+				put_unaligned_le16(1055, data + 0x100 + 4 * i);
+				data[0x102 + 4 * i] = i;
+				if (page)
+					put_unaligned_le16(p103_table_page[i], data + 0x200 + 32 * i);
+			}
+		} else {
+			oob[1] = table;
+			memset(data, 0, 1056 * 2);
+			for (i = 0; p103_usage[table][i].value; i++)
+				put_unaligned_le16(p103_usage[table][i].value,
+						   data + 2 * p103_usage[table][i].block);
+		}
+	} else if (block == 1 && !page && !lane) {
+		*status = 0x40;
+		for (i = 0; i < 4; i++)
+			t16_meta(oob + i * 16, 0x1f, i ? 4 : 1, 100 + i, 0, U32_MAX);
+		put_unaligned_le32(1, data);
+		put_unaligned_le32(1, data + 4);
+		data += 4096;
+		put_unaligned_le32(0, data);
+		put_unaligned_le32(0xfffffff0, data + 4);
+		put_unaligned_le32(248 * 8192, data + 8);
+		put_unaligned_le32(24, data + 12);
+		put_unaligned_le32(0xffffff, data + 16);
+		put_unaligned_le32(7812516 - 24, data + 20);
+	} else if (block == 248 && !page && lane >= 2) {
+		*status = 0x40;
+		for (i = 0; i < 4; i++) {
+			u32 key = (lane - 2) * 4 + i;
+
+			t16_meta(oob + 16 * i, 1, 0, 1 + key, key, 0);
+			memset(data + 4096 * i, key, 4096);
+		}
+	}
+	return 0;
+}
+
+static void sftl_test_p103_medium(struct kunit *test)
+{
+	bool seed_only = true;
+	const struct apple_ppn_ops ops = { .read_page = p103_read_page };
+	struct apple_ppn ppn = {
+		.ops = &ops, .priv = &seed_only, .buses = 2, .caus = 4,
+		.blocks = 1056, .pages = 256, .page_size = 16384, .oob_size = 64,
+	};
+	struct apple_sftl_info info;
+	struct apple_sftl *sftl = NULL;
+	u8 *data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&ppn, &sftl), -EOPNOTSUPP);
+	KUNIT_ASSERT_NULL(test, sftl);
+	seed_only = false;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&ppn, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.disk_pages, 7812500U);
+	KUNIT_EXPECT_EQ(test, info.logical_pages, 7812516U);
+	KUNIT_EXPECT_EQ(test, apple_sftl_read(sftl, 23, data), 0);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(data, 23, 4096), NULL);
+	KUNIT_EXPECT_EQ(test, apple_sftl_read(sftl, 7812515, data), 0);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(data, 0, 4096), NULL);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 23, data, 1), -EROFS);
+	apple_sftl_free(sftl);
+}
+
 /* The VFL bank: header at page 0, lane tables at 1..4, the checkpoint at 5. */
 static int t16_vfl(struct t16_fixture *f, unsigned int lane, u32 block,
 		   unsigned int page, u8 *data, u8 *oob, u8 *status)
@@ -4443,6 +4598,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_reject_other_geometry),
 	KUNIT_CASE(sftl_test_reject_inactive_lane_gap),
 	KUNIT_CASE(sftl_test_16gb_medium),
+	KUNIT_CASE(sftl_test_p103_medium),
 	KUNIT_CASE(sftl_test_16gb_second_bootstrap),
 	KUNIT_CASE(sftl_test_16gb_context_rules),
 	KUNIT_CASE(sftl_test_16gb_native_summary),

@@ -117,6 +117,20 @@ static const struct sftl_geometry sftl_16gb = {
 };
 
 /*
+ * P103, 12H321, 16 KiB pages. The bootstrap names two groups of four
+ * lanes in block 1055. The LwVM header records 32,000,000,000 bytes.
+ * Use the 12H321 compact context and require full map coverage,
+ * including the expected 16 internal keys, before publishing the disk.
+ */
+static const struct sftl_geometry sftl_p103 = {
+	.buses = 2, .caus = 4, .lanes = 8, .blocks = 1056, .pages = 256,
+	.subblocks = 1052, .vfl_pages = 128, .vfl_first = 1055,
+	.bootstrap = { 1055 }, .nr_bootstrap = 1,
+	.map_batch = 16, .disk_pages = 7812500, .lpages = 7812516,
+	.summary_sequences = true, .lpp = 4,
+};
+
+/*
  * 32 GB Hynix PPN 1.6 with 13G37 (iOS 9.3.6) on the media, an iPad3,3, as
  * measured read-only on 2026-12-02: four packages of two CAUs, eight lanes
  * (lane = bus + 2 * (2 * CE + CAU)), 2048 blocks of 256 pages of 8 KiB, so two
@@ -164,6 +178,7 @@ static const struct sftl_geometry sftl_64gb_8k = {
 static const struct sftl_geometry *const sftl_geometries[] = {
 	&sftl_64gb,
 	&sftl_16gb,
+	&sftl_p103,
 	&sftl_32gb,
 	&sftl_64gb_8k,
 };

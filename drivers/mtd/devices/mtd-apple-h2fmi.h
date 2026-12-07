@@ -67,6 +67,14 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 		*geometry = g;
 		return 0;
 	}
+	/* iPad 4 (P103, A6X), 32 GB: four CAUs per bus, 1056 blocks of 256
+	 * 16 KiB pages, read on 2026-12-05. Reads only until it is qualified. */
+	if (g.caus == 4 && g.cau_bits == 4 && g.blocks == 1056 &&
+	    g.block_bits == 11 && g.pages == 256 && g.slc_pages == 128 &&
+	    g.page_bits == 8) {
+		*geometry = g;
+		return 0;
+	}
 	if (g.caus == 8 && g.cau_bits == 3 && g.blocks == 2088 &&
 	    g.block_bits == 12 && g.pages == 128 && g.slc_pages == 64 &&
 	    g.page_bits == 7) {
