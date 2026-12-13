@@ -1,26 +1,39 @@
-OrchardLinux kernel (32-bit)
-============================
+OrchardLinux kernel — iPad 4 (Apple A6X, iPad3,6 / P103)
+========================================================
 
-The kernel Orchard runs on iPads with A5 to A6X chips (iPad 2, iPad 3, iPad
-mini): upstream Linux v6.12 with the Apple 32-bit work on top. The A7 and
-later boards are on branch main.
+A fork of OrchardLinux/linux (https://github.com/OrchardLinux/linux) narrowed
+to one board: the iPad 4 (iPad3,6, p103ap), Apple A6X (S5L8955X). The iPad 4
+work is on branch ipad4-p103.
 
-The branch is upstream plus one merge commit per layer: import/cascadia,
-armv7/<subsystem>, configs. The work comes from Project Cascadia (rzxvx and
-its contributors), Corellium's Project Sandcastle drivers as Cascadia ported
-them, and Orchard's contributors; every commit keeps its author.
+Orchard's kernel is upstream Linux v6.12 with the Apple 32-bit (A5–A6X)
+support on top: from Project Cascadia (rzxvx and its contributors),
+Corellium's Project Sandcastle drivers as Cascadia ported them, and Orchard's
+own contributors. Every commit keeps its original author.
 
-Contributing
-------------
+What this branch adds for the iPad 4 (P103)
+-------------------------------------------
 
-Kernel work for Orchard is a pull request here, against armv7; the orchard
-repository (https://github.com/OrchardLinux/orchard) holds no kernel patches.
-The checks compile the branch with orchard's recipe and run orchard's kernel
-tests. Build your branch with:
+- device tree for the iPad 4 (ipad4-p103/: p103-full.dts, p103-gpu.dtsi,
+  p103-audio.dtsi)
+- defconfig entries for the A6X: Apple SGX (SGX554MP4) and A6X audio
+- the A6X bring-up status: BRINGUP-STATUS.md
+
+What works on the iPad 4 today (bring-up in RAM): both cores up to 1392 MHz
+with CPU-frequency scaling and suspend/resume, the display and backlight,
+multi-touch, Wi-Fi (2.4 + 5 GHz), Bluetooth, speakers and the microphone and
+headphones, the accelerometer, compass and light sensor, battery and
+charging, and the SGX554MP4 GPU (basic acceleration). Still open: a fully
+stable 3D GPU, hardware video decode, a stand-alone boot chain, and a
+permanent install on the iPad's own flash. See BRINGUP-STATUS.md.
+
+Building
+--------
+
+Built with Orchard's recipe, pointed at this tree and the p103 board:
 
     orchard build --device <board> --kernel-tree <dir>
 
-Commit style: AGENTS.md. Orchard builds the commit named in its
-kernel/upstream-armv7.lock; a pull request there takes a newer one.
+The other Apple boards (iPad 2, iPad 3, iPad mini) and the A7-and-later work
+live on the upstream project's own branches.
 
-Upstream's README: Documentation/admin-guide/README.rst.
+Upstream's kernel README: Documentation/admin-guide/README.rst.
